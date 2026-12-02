@@ -1,8 +1,3 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Get a free hosted Postgres database in seconds: `npx create-db`
-
 generator client {
   provider = "prisma-client"
   output   = "../generated/prisma"
@@ -19,4 +14,74 @@ model User {
   passwordHash String
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+
+  memberships ConversationMember[]
+  messages    Message[]
+}
+
+enum ConversationType {
+  DIRECT
+  GROUP
+}
+
+enum MemberRole {
+  MEMBER
+  ADMIN
+}
+
+// A 1:1 chat is a conversation with exactly two members, so DMs and groups
+// share one model.
+model Conversation {
+  id        String           @id @default(uuid())
+  type      ConversationType
+  title     String?
+  // For DIRECT chats only: "<smallerUserId>:<largerUserId>". The unique
+  // constraint guarantees there is never more than one DM between two people.
+  directKey String?          @unique
+  // Last sequence number handed out in this conversation. Incremented inside a
+  // transaction, so every message gets a unique, gap-free, ordered seq.
+  lastSeq   Int              @default(0)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  members  ConversationMember[]
+  messages Message[]
+}
+
+model ConversationMember {
+  conversationId   String
+  userId           String
+  role             MemberRole @default(MEMBER)
+  // Highest seq this member's device has received (double grey tick).
+  lastDeliveredSeq Int        @default(0)
+  // Highest seq this member has seen (blue tick). Unread = lastSeq - lastReadSeq.
+  lastReadSeq      Int        @default(0)
+  joinedAt         DateTime   @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, userId])
+  @@index([userId])
+}
+
+model Message {
+  id             String   @id @default(uuid())
+  conversationId String
+  senderId       String
+  // Server-assigned position within the conversation. Clients sort by this,
+  // never by their own clocks.
+  seq            Int
+  // Client-generated id. A retried send carries the same id, so the server can
+  // recognise it and avoid storing the message twice.
+  clientMsgId    String
+  body           String
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  // Also serves as the index for cursor pagination (conversationId, seq).
+  @@unique([conversationId, seq])
+  @@unique([senderId, clientMsgId])
 }
