@@ -1,0 +1,100 @@
+import { Prisma } from "../../generated/prisma/client";
+import { prisma } from "../db";
+import { assertMember } from "./conversations";
+
+export type SendInput = { conversationId: string; clientMsgId: string; body: string };
+
+/**
+ * Stores a message and gives it the next seq in its conversation.
+ *
+ * Idempotent: if this sender already sent a message with the same clientMsgId
+ * (a retry after a dropped connection), the stored message is returned and
+ * `duplicate` is true. Nothing is stored twice.
+ */
+export async function sendMessage(senderId: string, input: SendInput) {
+  await assertMember(senderId, input.conversationId);
+
+  const existing = await findByClientId(senderId, input.clientMsgId);
+  if (existing) return { message: existing, duplicate: true };
+
+  try {
+    const message = await prisma.$transaction(async (tx) => {
+      // The increment is atomic and locks the conversation row until the
+      // transaction commits, so concurrent senders get distinct seq values.
+      const { lastSeq: seq } = await tx.conversation.update({
+        where: { id: input.conversationId },
+        data: { lastSeq: { increment: 1 } },
+        select: { lastSeq: true },
+      });
+
+      const created = await tx.message.create({
+        data: {
+          conversationId: input.conversationId,
+          clientMsgId: input.clientMsgId,
+          body: input.body,
+          senderId,
+          seq,
+        },
+      });
+
+      // Your own message is never unread for you.
+      await tx.conversationMember.update({
+        where: { conversationId_userId: { conversationId: input.conversationId, userId: senderId } },
+        data: { lastDeliveredSeq: seq, lastReadSeq: seq },
+      });
+
+      return created;
+    });
+    return { message, duplicate: false };
+  } catch (err) {
+    // Two copies of the same retry raced past the check above; the unique
+    // constraint on (senderId, clientMsgId) let only one in.
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      const winner = await findByClientId(senderId, input.clientMsgId);
+      if (winner) return { message: winner, duplicate: true };
+    }
+    throw err;
+  }
+}
+
+function findByClientId(senderId: string, clientMsgId: string) {
+  return prisma.message.findUnique({
+    where: { senderId_clientMsgId: { senderId, clientMsgId } },
+  });
+}
+
+export type ReceiptKind = "delivered" | "read";
+
+/**
+ * Moves a member's delivered or read marker forward to `seq`.
+ * Markers only ever move forward, and reading implies delivery.
+ * Returns the new seq, or null when nothing changed (no need to notify anyone).
+ */
+export async function markReceipt(
+  userId: string,
+  conversationId: string,
+  seq: number,
+  kind: ReceiptKind,
+) {
+  await assertMember(userId, conversationId);
+
+  // Never let a client mark messages that don't exist yet.
+  const { lastSeq } = await prisma.conversation.findUniqueOrThrow({
+    where: { id: conversationId },
+    select: { lastSeq: true },
+  });
+  const target = Math.min(seq, lastSeq);
+  const where = { conversationId, userId };
+
+  const delivered = await prisma.conversationMember.updateMany({
+    where: { ...where, lastDeliveredSeq: { lt: target } },
+    data: { lastDeliveredSeq: target },
+  });
+  if (kind === "delivered") return delivered.count > 0 ? target : null;
+
+  const read = await prisma.conversationMember.updateMany({
+    where: { ...where, lastReadSeq: { lt: target } },
+    data: { lastReadSeq: target },
+  });
+  return read.count > 0 ? target : null;
+}

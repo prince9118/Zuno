@@ -1,14 +1,9 @@
-import express from "express";
-import authRoutes from "./routes/auth";
+import { createServer } from "node:http";
+import { app } from "./app";
+import { attachRealtime } from "./realtime/server";
 
-const app = express();
-app.use(express.json());
-
-app.use("/api/auth", authRoutes);
-
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok" });
-});
+const server = createServer(app);
+attachRealtime(server);
 
 const port = Number(process.env.PORT) || 3000;
-app.listen(port, () => console.log(`Server listening on port ${port}`));
+server.listen(port, () => console.log(`Server listening on port ${port} (WebSocket at /ws)`));
