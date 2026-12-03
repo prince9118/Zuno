@@ -96,6 +96,10 @@ async function handleFrame(conn: Conn, raw: string) {
     return send(ws, { type: "auth.ok", userId: conn.userId });
   }
 
+  // Answered before rate limiting: a busy client must still be able to tell
+  // that its connection is alive.
+  if (event.type === "ping") return send(ws, { type: "pong" });
+
   if (!takeToken(conn)) {
     return send(ws, { type: "error", code: "rate_limited", message: "Slow down", ref: refOf(event) });
   }
@@ -115,6 +119,9 @@ async function handleEvent(userId: string, ws: WebSocket, event: ClientEvent) {
   switch (event.type) {
     case "auth":
       return send(ws, { type: "error", code: "already_authenticated", message: "Already authenticated" });
+
+    case "ping":
+      return; // answered in handleFrame
 
     case "message.send": {
       const { message, duplicate } = await sendMessage(userId, event);

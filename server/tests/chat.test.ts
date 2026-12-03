@@ -125,6 +125,13 @@ describe("messaging over WebSocket", () => {
     expect((await closed).code).toBe(4001);
   });
 
+  test("ping is answered with pong", async () => {
+    const c = await Client.connect(await register("pinger"));
+    c.send({ type: "ping" });
+    await c.waitFor((e) => e.type === "pong");
+    c.close();
+  });
+
   test("a sent message is acked to the sender and delivered to the recipient", async () => {
     const [alice, bob] = await Promise.all([register("alice"), register("bob")]);
     const id = await openDirect(alice, bob);

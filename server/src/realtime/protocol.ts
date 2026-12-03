@@ -20,6 +20,9 @@ export const clientEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("message.delivered"), conversationId, seq }),
   z.object({ type: z.literal("message.read"), conversationId, seq }),
   z.object({ type: z.literal("typing"), conversationId }),
+  // Browsers can't send WebSocket ping frames from JavaScript, so clients use
+  // this to check that the connection is still alive.
+  z.object({ type: z.literal("ping") }),
 ]);
 
 export type ClientEvent = z.infer<typeof clientEvent>;
@@ -42,4 +45,5 @@ export type ServerEvent =
   // Double grey tick (delivered) or blue tick (read) from another member.
   | { type: "receipt"; kind: "delivered" | "read"; conversationId: string; userId: string; seq: number }
   | { type: "typing"; conversationId: string; userId: string }
+  | { type: "pong" }
   | { type: "error"; code: string; message: string; ref?: string };
