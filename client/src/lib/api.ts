@@ -1,0 +1,71 @@
+import type { Conversation, Message, User } from "./types";
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+let token: string | null = null;
+let onUnauthorized: () => void = () => {};
+
+export function setToken(value: string | null) {
+  token = value;
+}
+
+/** Called when the server rejects the token (expired or invalid). */
+export function setUnauthorizedHandler(handler: () => void) {
+  onUnauthorized = handler;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...(token && { authorization: `Bearer ${token}` }),
+      ...init.headers,
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && token) onUnauthorized();
+    const message =
+      typeof body.error === "string" ? body.error : (Object.values(body.error ?? {}).flat()[0] as string);
+    throw new ApiError(res.status, message || `Request failed (${res.status})`);
+  }
+  return body as T;
+}
+
+type AuthResponse = { user: User; token: string };
+
+export const api = {
+  register: (data: { email: string; password: string; name?: string }) =>
+    request<AuthResponse>("/auth/register", { method: "POST", body: JSON.stringify(data) }),
+
+  login: (data: { email: string; password: string }) =>
+    request<AuthResponse>("/auth/login", { method: "POST", body: JSON.stringify(data) }),
+
+  me: () => request<{ user: User }>("/auth/me"),
+
+  searchUsers: (q: string) => request<{ users: User[] }>(`/users/search?q=${encodeURIComponent(q)}`),
+
+  conversations: () => request<{ conversations: Conversation[] }>("/conversations"),
+
+  conversation: (id: string) => request<{ conversation: Conversation }>(`/conversations/${id}`),
+
+  openDirect: (userId: string) =>
+    request<{ conversation: Conversation }>("/conversations/direct", {
+      method: "POST",
+      body: JSON.stringify({ userId }),
+    }),
+
+  messages: (id: string, opts: { before?: number; after?: number; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts)) if (v !== undefined) params.set(k, String(v));
+    return request<{ messages: Message[] }>(`/conversations/${id}/messages?${params}`);
+  },
+};

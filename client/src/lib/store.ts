@@ -1,0 +1,361 @@
+import { create } from "zustand";
+import { api, setToken, setUnauthorizedHandler } from "./api";
+import { contiguousSeq, highestSeq, lowestSeq, mergeMessages } from "./messages";
+import { ChatSocket, type SocketStatus } from "./socket";
+import type { ChatMessage, Conversation, Message, ServerEvent, User } from "./types";
+
+const TOKEN_KEY = "zuno.token";
+const PAGE_SIZE = 50;
+const TYPING_SHOW_MS = 3_000;
+const TYPING_SEND_EVERY_MS = 2_500;
+
+type State = {
+  me: User | null;
+  booting: boolean;
+  status: SocketStatus;
+  conversations: Record<string, Conversation>;
+  messages: Record<string, ChatMessage[]>;
+  hasOlder: Record<string, boolean>;
+  activeId: string | null;
+  /** conversationId → userId → time the "typing..." label should disappear */
+  typing: Record<string, Record<string, number>>;
+
+  restoreSession: () => Promise<void>;
+  authenticate: (mode: "login" | "register", data: { email: string; password: string; name?: string }) => Promise<void>;
+  logout: () => void;
+  openConversation: (id: string | null) => Promise<void>;
+  startDirectChat: (userId: string) => Promise<void>;
+  loadOlder: (id: string) => Promise<void>;
+  sendMessage: (conversationId: string, body: string) => void;
+  retry: (clientMsgId: string) => void;
+  notifyTyping: (conversationId: string) => void;
+  markRead: (conversationId: string) => void;
+};
+
+const socket = new ChatSocket({
+  getToken: () => localStorage.getItem(TOKEN_KEY),
+  onEvent: (e) => handleEvent(e),
+  onStatus: (status) => useChat.setState({ status }),
+  onReady: () => void resync(),
+  onAuthFailed: () => useChat.getState().logout(),
+});
+
+const lastTypingSent: Record<string, number> = {};
+
+export const useChat = create<State>()((set, get) => ({
+  me: null,
+  booting: true,
+  status: "offline",
+  conversations: {},
+  messages: {},
+  hasOlder: {},
+  activeId: null,
+  typing: {},
+
+  async restoreSession() {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) return set({ booting: false });
+    setToken(token);
+    try {
+      const { user } = await api.me();
+      set({ me: user });
+      await startSession();
+    } catch {
+      get().logout();
+    } finally {
+      set({ booting: false });
+    }
+  },
+
+  async authenticate(mode, data) {
+    const { user, token } = mode === "login" ? await api.login(data) : await api.register(data);
+    // Stored in localStorage so a refresh keeps you signed in. Any script on the
+    // page can read it, so an XSS bug would leak it; an httpOnly cookie avoids
+    // that, at the cost of CSRF protection. A deliberate trade-off for now.
+    localStorage.setItem(TOKEN_KEY, token);
+    setToken(token);
+    set({ me: user });
+    await startSession();
+  },
+
+  logout() {
+    socket.stop();
+    localStorage.removeItem(TOKEN_KEY);
+    setToken(null);
+    set({ me: null, conversations: {}, messages: {}, hasOlder: {}, activeId: null, typing: {}, status: "offline" });
+  },
+
+  async openConversation(id) {
+    set({ activeId: id });
+    if (!id) return;
+    if (!get().messages[id]) {
+      const { messages } = await api.messages(id, { limit: PAGE_SIZE });
+      addMessages(id, messages);
+      set((s) => ({ hasOlder: { ...s.hasOlder, [id]: messages.length === PAGE_SIZE } }));
+    }
+    get().markRead(id);
+  },
+
+  async startDirectChat(userId) {
+    const { conversation } = await api.openDirect(userId);
+    upsertConversation(conversation);
+    await get().openConversation(conversation.id);
+  },
+
+  async loadOlder(id) {
+    const before = lowestSeq(get().messages[id] ?? []);
+    if (!before || before <= 1 || !get().hasOlder[id]) return;
+    const { messages } = await api.messages(id, { before, limit: PAGE_SIZE });
+    addMessages(id, messages);
+    set((s) => ({ hasOlder: { ...s.hasOlder, [id]: messages.length === PAGE_SIZE } }));
+  },
+
+  sendMessage(conversationId, body) {
+    const me = get().me!;
+    const message: ChatMessage = {
+      status: "pending",
+      conversationId,
+      senderId: me.id,
+      // Generated once, here. Every retry of this message reuses it, which is
+      // what lets the server recognise a retry and not store it twice.
+      clientMsgId: crypto.randomUUID(),
+      body,
+      createdAt: new Date().toISOString(),
+    };
+    set((s) => ({ messages: { ...s.messages, [conversationId]: [...(s.messages[conversationId] ?? []), message] } }));
+    // The recipient hides "typing…" when this message arrives, so the next
+    // keystroke must be allowed to show it again straight away.
+    delete lastTypingSent[conversationId];
+    // If we're offline this returns false and the message stays pending.
+    // resync() sends every pending message once the socket is back.
+    socket.send({ type: "message.send", conversationId, clientMsgId: message.clientMsgId, body });
+  },
+
+  retry(clientMsgId) {
+    const message = findMessage(clientMsgId);
+    if (!message || message.status !== "failed") return;
+    updateMessage(clientMsgId, { status: "pending", error: undefined });
+    socket.send({ type: "message.send", conversationId: message.conversationId, clientMsgId, body: message.body });
+  },
+
+  notifyTyping(conversationId) {
+    const now = Date.now();
+    if (now - (lastTypingSent[conversationId] ?? 0) < TYPING_SEND_EVERY_MS) return;
+    lastTypingSent[conversationId] = now;
+    socket.send({ type: "typing", conversationId });
+  },
+
+  markRead(conversationId) {
+    const { me, activeId, conversations, messages } = get();
+    const conversation = conversations[conversationId];
+    if (!me || !conversation || activeId !== conversationId || document.visibilityState !== "visible") return;
+    const seq = Math.max(highestSeq(messages[conversationId] ?? []), conversation.lastSeq);
+    const mine = conversation.members.find((m) => m.id === me.id);
+    if (!mine || mine.lastReadSeq >= seq) return;
+    socket.send({ type: "message.read", conversationId, seq });
+    updateMember(conversationId, me.id, { lastReadSeq: seq, lastDeliveredSeq: Math.max(mine.lastDeliveredSeq, seq) });
+  },
+}));
+
+setUnauthorizedHandler(() => useChat.getState().logout());
+
+document.addEventListener("visibilitychange", () => {
+  const { activeId, markRead } = useChat.getState();
+  if (activeId) markRead(activeId);
+});
+
+async function startSession() {
+  const { conversations } = await api.conversations();
+  useChat.setState({ conversations: Object.fromEntries(conversations.map((c) => [c.id, c])) });
+  socket.start();
+}
+
+/**
+ * Runs every time the socket (re)authenticates. While we were offline we may
+ * have missed messages and receipts, and our own sends may not have arrived.
+ */
+async function resync() {
+  const { me } = useChat.getState();
+  if (!me) return;
+
+  // 1. Resend everything still pending, oldest first. Same clientMsgId, so a
+  //    message that did reach the server before the drop is not stored twice.
+  for (const list of Object.values(useChat.getState().messages)) {
+    for (const m of list) {
+      if (m.status === "pending") {
+        socket.send({ type: "message.send", conversationId: m.conversationId, clientMsgId: m.clientMsgId, body: m.body });
+      }
+    }
+  }
+
+  // 2. Refresh the chat list: new chats, unread counts and everyone's ticks.
+  const { conversations } = await api.conversations();
+  for (const c of conversations) upsertConversation(c);
+
+  // 3. Fetch what we missed in every chat whose history we've loaded.
+  await Promise.all(Object.keys(useChat.getState().messages).map(catchUp));
+
+  // 4. Tell senders this device has now received their messages (✓✓).
+  for (const c of conversations) {
+    const mine = c.members.find((m) => m.id === me.id);
+    if (mine && c.lastSeq > mine.lastDeliveredSeq) {
+      socket.send({ type: "message.delivered", conversationId: c.id, seq: c.lastSeq });
+    }
+  }
+
+  const { activeId, markRead } = useChat.getState();
+  if (activeId) markRead(activeId);
+}
+
+const catchingUp = new Map<string, Promise<void>>();
+
+/**
+ * Fetches every message after the last gap-free point in a chat. Runs at most
+ * once at a time per chat; a second caller waits for the run in progress.
+ */
+function catchUp(conversationId: string): Promise<void> {
+  const running = catchingUp.get(conversationId);
+  if (running) return running;
+  const run = (async () => {
+    try {
+      let after = contiguousSeq(useChat.getState().messages[conversationId] ?? []);
+      for (;;) {
+        const { messages } = await api.messages(conversationId, { after, limit: 100 });
+        addMessages(conversationId, messages);
+        if (messages.length < 100) break;
+        after = messages[messages.length - 1].seq;
+      }
+    } finally {
+      catchingUp.delete(conversationId);
+    }
+  })();
+  catchingUp.set(conversationId, run);
+  return run;
+}
+
+async function handleEvent(event: ServerEvent) {
+  const { me } = useChat.getState();
+  if (!me) return;
+
+  switch (event.type) {
+    case "message.ack":
+      addMessages(event.message.conversationId, [event.message]);
+      bumpConversation(event.message);
+      return;
+
+    case "message.new": {
+      const { message } = event;
+      const id = message.conversationId;
+      // Someone started a new chat with us: fetch it so it appears in the list.
+      if (!useChat.getState().conversations[id]) {
+        upsertConversation((await api.conversation(id)).conversation);
+      }
+      addMessages(id, [message]);
+      bumpConversation(message);
+      clearTyping(id, message.senderId);
+
+      // A message arrived with a hole before it (one was lost on a socket that
+      // died without us noticing). Fetch the hole now rather than at next reconnect.
+      const loaded = useChat.getState().messages[id];
+      if (loaded && contiguousSeq(loaded) < highestSeq(loaded)) void catchUp(id);
+
+      if (message.senderId !== me.id) {
+        socket.send({ type: "message.delivered", conversationId: id, seq: message.seq });
+        useChat.getState().markRead(id); // no-op unless this chat is open and visible
+      }
+      return;
+    }
+
+    case "receipt": {
+      const field = event.kind === "read" ? "lastReadSeq" : "lastDeliveredSeq";
+      const member = useChat.getState().conversations[event.conversationId]?.members.find((m) => m.id === event.userId);
+      if (!member) return;
+      updateMember(event.conversationId, event.userId, {
+        [field]: Math.max(member[field], event.seq),
+        ...(event.kind === "read" && { lastDeliveredSeq: Math.max(member.lastDeliveredSeq, event.seq) }),
+      });
+      return;
+    }
+
+    case "typing": {
+      const until = Date.now() + TYPING_SHOW_MS;
+      useChat.setState((s) => ({
+        typing: { ...s.typing, [event.conversationId]: { ...s.typing[event.conversationId], [event.userId]: until } },
+      }));
+      setTimeout(() => {
+        if (useChat.getState().typing[event.conversationId]?.[event.userId] === until) {
+          clearTyping(event.conversationId, event.userId);
+        }
+      }, TYPING_SHOW_MS);
+      return;
+    }
+
+    case "error":
+      if (event.ref) updateMessage(event.ref, { status: "failed", error: event.message });
+      else console.warn("Server error:", event);
+      return;
+  }
+}
+
+// ---- small state helpers -------------------------------------------------
+
+function addMessages(conversationId: string, incoming: Message[]) {
+  useChat.setState((s) => ({
+    messages: { ...s.messages, [conversationId]: mergeMessages(s.messages[conversationId] ?? [], incoming) },
+  }));
+}
+
+function upsertConversation(conversation: Conversation) {
+  useChat.setState((s) => ({ conversations: { ...s.conversations, [conversation.id]: conversation } }));
+}
+
+function bumpConversation(message: Message) {
+  const { conversations, me } = useChat.getState();
+  const c = conversations[message.conversationId];
+  if (!c || message.seq < c.lastSeq) return;
+  upsertConversation({
+    ...c,
+    lastSeq: message.seq,
+    lastMessage: message,
+    updatedAt: message.createdAt,
+    // Your own message (from this or another device) is read by definition,
+    // matching what the server records.
+    members:
+      message.senderId === me?.id
+        ? c.members.map((m) =>
+            m.id === me.id
+              ? { ...m, lastReadSeq: Math.max(m.lastReadSeq, message.seq), lastDeliveredSeq: Math.max(m.lastDeliveredSeq, message.seq) }
+              : m,
+          )
+        : c.members,
+  });
+}
+
+function updateMember(conversationId: string, userId: string, patch: Partial<Conversation["members"][number]>) {
+  const c = useChat.getState().conversations[conversationId];
+  if (!c) return;
+  upsertConversation({ ...c, members: c.members.map((m) => (m.id === userId ? { ...m, ...patch } : m)) });
+}
+
+function findMessage(clientMsgId: string) {
+  for (const list of Object.values(useChat.getState().messages)) {
+    const found = list.find((m) => m.clientMsgId === clientMsgId);
+    if (found) return found;
+  }
+}
+
+function updateMessage(clientMsgId: string, patch: { status: "pending" | "failed"; error?: string }) {
+  const message = findMessage(clientMsgId);
+  if (!message || message.status === "sent") return;
+  const id = message.conversationId;
+  useChat.setState((s) => ({
+    messages: { ...s.messages, [id]: s.messages[id].map((m) => (m.clientMsgId === clientMsgId ? { ...message, ...patch } : m)) },
+  }));
+}
+
+function clearTyping(conversationId: string, userId: string) {
+  useChat.setState((s) => {
+    const { [userId]: _, ...rest } = s.typing[conversationId] ?? {};
+    return { typing: { ...s.typing, [conversationId]: rest } };
+  });
+}
