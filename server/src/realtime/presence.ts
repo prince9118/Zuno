@@ -67,6 +67,14 @@ export class Presence {
   }
 
   /** Who of these users is online. Users in their grace period count as online. */
+  /**
+   * Users with an open connection right now, without the grace period that
+   * onlineSet adds. Someone who just closed the tab should get a notification.
+   */
+  connectedSet(userIds: string[]) {
+    return this.store.online(userIds);
+  }
+
   async onlineSet(userIds: string[]) {
     const online = await this.store.online(userIds);
     for (const id of userIds) if (this.pending.has(id)) online.add(id);

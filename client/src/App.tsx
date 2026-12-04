@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { AuthScreen } from "./components/AuthScreen";
 import { ChatWindow } from "./components/ChatWindow";
 import { Sidebar } from "./components/Sidebar";
+import { onOpenChat, registerServiceWorker, reportActiveChat } from "./lib/push";
 import { useChat } from "./lib/store";
 
 export function App() {
@@ -10,8 +11,25 @@ export function App() {
   const activeId = useChat((s) => s.activeId);
 
   useEffect(() => {
+    registerServiceWorker()?.catch((err) => console.warn("Service worker not registered:", err));
     useChat.getState().restoreSession();
+    // A click on a notification focuses this tab and asks it to show that chat.
+    return onOpenChat((id) => void useChat.getState().openConversation(id));
   }, []);
+
+  // Opened from a notification while no tab was open: /?chat=<id>
+  useEffect(() => {
+    if (!me) return;
+    const params = new URLSearchParams(location.search);
+    const chat = params.get("chat");
+    if (!chat) return;
+    history.replaceState(null, "", location.pathname);
+    void useChat.getState().openConversation(chat);
+  }, [me]);
+
+  useEffect(() => {
+    reportActiveChat(document.visibilityState === "visible" ? activeId : null);
+  }, [activeId]);
 
   if (booting) return <div className="splash">Zuno</div>;
   if (!me) return <AuthScreen />;

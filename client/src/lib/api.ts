@@ -44,6 +44,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 type AuthResponse = { user: User; token: string };
 
 export const api = {
+  pushPublicKey: () => request<{ publicKey: string }>("/push/public-key"),
+
+  subscribePush: (subscription: PushSubscriptionJSON) =>
+    request<void>("/push/subscriptions", { method: "POST", body: JSON.stringify(subscription) }),
+
+  unsubscribePush: (endpoint: string) =>
+    request<void>("/push/subscriptions", { method: "DELETE", body: JSON.stringify({ endpoint }) }),
+
   register: (data: { email: string; password: string; name?: string }) =>
     request<AuthResponse>("/auth/register", { method: "POST", body: JSON.stringify(data) }),
 

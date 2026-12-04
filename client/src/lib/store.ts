@@ -3,6 +3,7 @@ import { ApiError, api, setToken, setUnauthorizedHandler } from "./api";
 import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages } from "./messages";
 import { ChatSocket, type SocketStatus } from "./socket";
 import type { Attachment, ChatMessage, Conversation, Message, ServerEvent, User } from "./types";
+import { forgetPush } from "./push";
 import { checkFile, imageSize, localPreviews, uploadFile } from "./uploads";
 
 const TOKEN_KEY = "zuno.token";
@@ -90,6 +91,7 @@ export const useChat = create<State>()((set, get) => ({
 
   logout() {
     socket.stop();
+    void forgetPush(localStorage.getItem(TOKEN_KEY));
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
     set({ me: null, conversations: {}, messages: {}, hasOlder: {}, activeId: null, typing: {}, status: "offline" });

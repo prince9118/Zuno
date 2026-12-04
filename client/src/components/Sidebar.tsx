@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { conversationTitle, otherMember, previewText, unreadCount } from "../lib/messages";
 import { useChat } from "../lib/store";
 import type { User } from "../lib/types";
@@ -6,6 +6,7 @@ import { Avatar } from "./Avatar";
 import { formatTime } from "./format";
 import { UserPicker } from "./UserPicker";
 import { useUserSearch } from "./useUserSearch";
+import { disablePush, enablePush, pushState, type PushState } from "../lib/push";
 
 type Mode = "list" | "menu" | "new-chat" | "new-group";
 
@@ -38,6 +39,7 @@ export function Sidebar() {
               <button role="menuitem" onClick={() => setMode("new-group")}>
                 New group
               </button>
+              <NotificationsToggle />
             </div>
           )}
         </div>
@@ -168,5 +170,41 @@ function NewGroup({ onDone }: { onDone: () => void }) {
         </button>
       </div>
     </form>
+  );
+}
+
+const pushLabels: Record<PushState, string> = {
+  on: "Turn off notifications",
+  off: "Turn on notifications",
+  denied: "Notifications blocked in the browser",
+  unavailable: "Notifications aren't set up on the server",
+  unsupported: "Notifications not supported here",
+};
+
+function NotificationsToggle() {
+  const [state, setState] = useState<PushState | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void pushState().then(setState);
+  }, []);
+  if (!state) return null;
+  const actionable = state === "on" || state === "off";
+  return (
+    <button
+      role="menuitem"
+      disabled={!actionable || busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          setState(state === "on" ? await disablePush() : await enablePush());
+        } catch (err) {
+          console.warn("Could not change notifications:", err);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      {busy ? (state === "on" ? "Turning off…" : "Turning on…") : pushLabels[state]}
+    </button>
   );
 }

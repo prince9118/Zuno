@@ -1,3 +1,4 @@
+import { notifyOfflineMembers } from "../services/push";
 import type { Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import { verifyToken } from "../auth";
@@ -143,6 +144,7 @@ async function handleEvent(hub: Hub, conn: Conn, event: ClientEvent) {
         const members = await getMemberIds(event.conversationId);
         // Everyone in the chat, including the sender's other tabs and devices.
         hub.sendToUsers(members, { type: "message.new", message }, conn.id);
+        void notifyOfflineMembers(hub, message, members);
       }
       return;
     }

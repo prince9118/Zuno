@@ -17,8 +17,9 @@ model User {
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
-  memberships ConversationMember[]
-  messages    Message[]
+  memberships       ConversationMember[]
+  messages          Message[]
+  pushSubscriptions PushSubscription[]
 }
 
 enum ConversationType {
@@ -104,4 +105,20 @@ model Message {
   // Also serves as the index for cursor pagination (conversationId, seq).
   @@unique([conversationId, seq])
   @@unique([senderId, clientMsgId])
+}
+
+// One browser (or device) that asked for push notifications. The endpoint is
+// the push service URL for that browser; p256dh and auth are the keys used to
+// encrypt the payload so only that browser can read it.
+model PushSubscription {
+  id        String   @id @default(uuid())
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
