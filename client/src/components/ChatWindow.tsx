@@ -1,9 +1,10 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { conversationTitle, tickFor, type Tick } from "../lib/messages";
+import { conversationTitle, isSystem, otherMember, systemText, tickFor, type Tick } from "../lib/messages";
 import { useChat } from "../lib/store";
 import type { ChatMessage } from "../lib/types";
 import { Avatar } from "./Avatar";
-import { formatClock, formatDay } from "./format";
+import { formatClock, formatDay, formatLastSeen } from "./format";
+import { GroupInfo } from "./GroupInfo";
 
 const EMPTY: ChatMessage[] = [];
 
@@ -19,6 +20,7 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   const stickToBottom = useRef(true);
   const restoreFrom = useRef<number | null>(null);
   const loadingOlder = useRef(false);
+  const [showInfo, setShowInfo] = useState(false);
 
   // Keep the view in the right place when the message list changes:
   // - after loading older messages, keep what you were looking at in place
@@ -50,66 +52,94 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
 
   if (!conversation) return null;
   const title = conversationTitle(conversation, me.id);
+  const isGroup = conversation.type === "GROUP";
+  const other = otherMember(conversation, me.id);
   const typingNames = Object.keys(typingUsers ?? {})
     .map((id) => conversation.members.find((m) => m.id === id))
     .filter((m) => m !== undefined)
-    .map((m) => m.name || m.email);
+    .map((m) => (m.name || m.email).split(" ")[0]);
+
+  // Header subtitle: typing beats everything; then presence for a DM, or the
+  // member list for a group.
+  const subtitle = typingNames.length
+    ? isGroup
+      ? `${typingNames.join(", ")} ${typingNames.length > 1 ? "are" : "is"} typing…`
+      : "typing…"
+    : other
+      ? other.online
+        ? "online"
+        : formatLastSeen(other.lastSeenAt)
+      : [...conversation.members]
+          .sort((a, b) => Number(b.id === me.id) - Number(a.id === me.id))
+          .map((m) => (m.id === me.id ? "You" : m.name || m.email))
+          .join(", ");
 
   return (
-    <main className="chat">
-      <header className="chat-header">
-        <button className="icon back" title="Back" onClick={() => openConversation(null)}>
-          ←
-        </button>
-        <Avatar name={title} />
-        <div className="grow clip">
-          <div className="title clip">{title}</div>
-          <div className={`subtitle ${typingNames.length ? "typing" : ""}`}>
-            {typingNames.length
-              ? conversation.type === "GROUP"
-                ? `${typingNames.join(", ")} typing…`
-                : "typing…"
-              : conversation.members
-                  .filter((m) => m.id !== me.id)
-                  .map((m) => m.email)
-                  .join(", ")}
-          </div>
-        </div>
-      </header>
-
-      <div className="messages" ref={scroller} onScroll={onScroll}>
-        {hasOlder && <div className="muted center pad">Loading older messages…</div>}
-        {messages.map((m, i) => {
-          const prev = messages[i - 1];
-          const newDay = !prev || formatDay(prev.createdAt) !== formatDay(m.createdAt);
-          const mine = m.senderId === me.id;
-          return (
-            <div key={m.clientMsgId}>
-              {newDay && <div className="day">{formatDay(m.createdAt)}</div>}
-              <div className={`bubble-row ${mine ? "mine" : ""}`}>
-                <div className={`bubble ${m.status}`}>
-                  {conversation.type === "GROUP" && !mine && (
-                    <div className="sender">{senderName(conversation.members, m.senderId)}</div>
-                  )}
-                  <span className="body">{m.body}</span>
-                  <span className="meta">
-                    {formatClock(m.createdAt)}
-                    {mine && <Ticks tick={tickFor(m, conversation, me.id)} />}
-                  </span>
-                  {m.status === "failed" && (
-                    <button className="retry" onClick={() => retry(m.clientMsgId)}>
-                      {m.error ?? "Not sent"}. Tap to retry
-                    </button>
-                  )}
-                </div>
+    <div className="chat-area">
+      <main className="chat">
+        <header className="chat-header">
+          <button className="icon back" title="Back" onClick={() => openConversation(null)}>
+            ←
+          </button>
+          <button
+            className="header-main"
+            disabled={!isGroup}
+            title={isGroup ? "Group info" : undefined}
+            onClick={() => setShowInfo((v) => !v)}
+          >
+            <Avatar name={title} group={isGroup} online={other?.online} />
+            <div className="grow clip">
+              <div className="title clip">{title}</div>
+              <div className={`subtitle ${typingNames.length ? "typing" : ""} ${other?.online && !typingNames.length ? "online" : ""}`}>
+                {subtitle}
               </div>
             </div>
-          );
-        })}
-      </div>
+          </button>
+        </header>
 
-      <Composer conversationId={conversationId} onSent={() => (stickToBottom.current = true)} />
-    </main>
+        <div className="messages" ref={scroller} onScroll={onScroll}>
+          {hasOlder && <div className="muted center pad">Loading older messages…</div>}
+          {messages.map((m, i) => {
+            const prev = messages[i - 1];
+            const newDay = !prev || formatDay(prev.createdAt) !== formatDay(m.createdAt);
+            const mine = m.senderId === me.id;
+            if (isSystem(m)) {
+              return (
+                <div key={m.clientMsgId}>
+                  {newDay && <div className="day">{formatDay(m.createdAt)}</div>}
+                  <div className="system-message">{systemText(m, conversation.members, me.id)}</div>
+                </div>
+              );
+            }
+            return (
+              <div key={m.clientMsgId}>
+                {newDay && <div className="day">{formatDay(m.createdAt)}</div>}
+                <div className={`bubble-row ${mine ? "mine" : ""}`}>
+                  <div className={`bubble ${m.status}`}>
+                    {isGroup && !mine && (
+                      <div className="sender">{senderName(conversation.members, m.senderId)}</div>
+                    )}
+                    <span className="body">{m.body}</span>
+                    <span className="meta">
+                      {formatClock(m.createdAt)}
+                      {mine && <Ticks tick={tickFor(m, conversation, me.id)} />}
+                    </span>
+                    {m.status === "failed" && (
+                      <button className="retry" onClick={() => retry(m.clientMsgId)}>
+                        {m.error ?? "Not sent"}. Tap to retry
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <Composer conversationId={conversationId} onSent={() => (stickToBottom.current = true)} />
+      </main>
+      {showInfo && isGroup && <GroupInfo conversation={conversation} onClose={() => setShowInfo(false)} />}
+    </div>
   );
 }
 

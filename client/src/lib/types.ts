@@ -4,6 +4,8 @@
 export type User = { id: string; email: string; name: string | null };
 
 export type Member = User & {
+  online: boolean;
+  lastSeenAt: string | null;
   role: "MEMBER" | "ADMIN";
   lastDeliveredSeq: number;
   lastReadSeq: number;
@@ -15,9 +17,19 @@ export type Message = {
   senderId: string;
   seq: number;
   clientMsgId: string;
+  kind: "TEXT" | "SYSTEM";
   body: string;
+  meta: SystemMeta | null;
   createdAt: string;
 };
+
+/** What a SYSTEM message describes. "names" snapshots everyone it mentions. */
+export type SystemMeta = { names: Record<string, string> } & (
+  | { action: "created"; title: string }
+  | { action: "added" | "removed"; userIds: string[] }
+  | { action: "left" }
+  | { action: "renamed"; title: string }
+);
 
 export type Conversation = {
   id: string;
@@ -51,6 +63,9 @@ export type ServerEvent =
   | { type: "message.new"; message: Message }
   | { type: "receipt"; kind: "delivered" | "read"; conversationId: string; userId: string; seq: number }
   | { type: "typing"; conversationId: string; userId: string }
+  | { type: "presence"; userId: string; online: boolean; lastSeenAt: string | null }
+  | { type: "conversation.updated"; conversationId: string }
+  | { type: "conversation.removed"; conversationId: string }
   | { type: "error"; code: string; message: string; ref?: string };
 
 export type ClientEvent =

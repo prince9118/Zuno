@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { contiguousSeq, highestSeq, lowestSeq, mergeMessages, tickFor, unreadCount } from "./messages";
+import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages, previewText, systemText, tickFor, unreadCount } from "./messages";
 import type { ChatMessage, Conversation, Message } from "./types";
 
 const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
@@ -8,7 +8,9 @@ const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
   senderId: "me",
   seq,
   clientMsgId,
+  kind: "TEXT",
   body: `message ${seq}`,
+  meta: null,
   createdAt: new Date(seq * 1000).toISOString(),
 });
 
@@ -56,6 +58,8 @@ describe("tickFor", () => {
     id,
     email: `${id}@x`,
     name: id,
+    online: false,
+    lastSeenAt: null,
     role: "MEMBER" as const,
     lastDeliveredSeq: delivered,
     lastReadSeq: read,
@@ -112,13 +116,66 @@ describe("unreadCount", () => {
     updatedAt: "",
     lastMessage: null,
     members: [
-      { id: "me", email: "me@x", name: "me", role: "MEMBER", lastDeliveredSeq: myRead, lastReadSeq: myRead },
-      { id: "bob", email: "bob@x", name: "bob", role: "MEMBER", lastDeliveredSeq: 0, lastReadSeq: 0 },
+      { id: "me", email: "me@x", name: "me", online: true, lastSeenAt: null, role: "MEMBER", lastDeliveredSeq: myRead, lastReadSeq: myRead },
+      { id: "bob", email: "bob@x", name: "bob", online: false, lastSeenAt: null, role: "MEMBER", lastDeliveredSeq: 0, lastReadSeq: 0 },
     ],
   });
 
   test("is the gap between the newest message and what I've read", () => {
     expect(unreadCount(conv(5, 2), "me")).toBe(3);
     expect(unreadCount(conv(5, 5), "me")).toBe(0);
+  });
+});
+
+describe("system messages", () => {
+  const members = [
+    { id: "me", email: "me@x", name: "Me", online: true, lastSeenAt: null, role: "ADMIN" as const, lastDeliveredSeq: 0, lastReadSeq: 0 },
+    { id: "bob", email: "bob@x", name: "Bob", online: false, lastSeenAt: null, role: "MEMBER" as const, lastDeliveredSeq: 0, lastReadSeq: 0 },
+  ];
+  const sys = (senderId: string, meta: any): Message & { meta: any } => ({ ...msg(1), senderId, kind: "SYSTEM", meta });
+
+  test("uses You for yourself and current names for members", () => {
+    expect(systemText(sys("me", { action: "added", userIds: ["bob"], names: {} }), members, "me")).toBe("You added Bob");
+    expect(systemText(sys("bob", { action: "renamed", title: "Trip", names: {} }), members, "me")).toBe('Bob renamed the group to "Trip"');
+  });
+
+  test("falls back to the snapshot for people no longer in the chat", () => {
+    const meta = { action: "removed", userIds: ["cat", "dan"], names: { cat: "Cat", dan: "Dan" } };
+    expect(systemText(sys("me", meta), members, "me")).toBe("You removed Cat and Dan");
+    expect(systemText(sys("eve", { action: "left", names: { eve: "Eve" } }), members, "me")).toBe("Eve left");
+  });
+
+  test("chat list previews show system text, and sender names in groups", () => {
+    const base: Conversation = { id: "c", type: "GROUP", title: "T", lastSeq: 1, updatedAt: "", members, lastMessage: null };
+    expect(previewText({ ...base, lastMessage: sys("bob", { action: "left", names: {} }) }, "me")).toBe("Bob left");
+    expect(previewText({ ...base, lastMessage: { ...msg(2), senderId: "bob", body: "hi" } }, "me")).toBe("Bob: hi");
+    expect(previewText({ ...base, type: "DIRECT", lastMessage: { ...msg(2), senderId: "bob", body: "hi" } }, "me")).toBe("hi");
+  });
+});
+
+describe("mergeConversation", () => {
+  const member = (id: string, read: number, extra = {}) => ({
+    id, email: `${id}@x`, name: id, online: false, lastSeenAt: null, role: "MEMBER" as const,
+    lastDeliveredSeq: read, lastReadSeq: read, ...extra,
+  });
+  const conv = (lastSeq: number, members: ReturnType<typeof member>[], title = "T"): Conversation => ({
+    id: "c", type: "GROUP", title, lastSeq, updatedAt: "", lastMessage: null, members,
+  });
+
+  test("an older snapshot cannot move read markers backwards (no unread badge on an open chat)", () => {
+    const local = conv(5, [member("me", 5)]);
+    const staleSnapshot = conv(5, [member("me", 4)]);
+    expect(unreadCount(mergeConversation(local, staleSnapshot), "me")).toBe(0);
+  });
+
+  test("the snapshot still wins for title, members and presence", () => {
+    const local = conv(5, [member("me", 5), member("bob", 2)], "Old");
+    const snapshot = conv(6, [member("me", 3), member("cat", 0, { online: true })], "New");
+    const merged = mergeConversation(local, snapshot);
+    expect(merged.title).toBe("New");
+    expect(merged.lastSeq).toBe(6);
+    expect(merged.members.map((m) => m.id)).toEqual(["me", "cat"]);
+    expect(merged.members[0].lastReadSeq).toBe(5);
+    expect(merged.members[1].online).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import { api, setToken, setUnauthorizedHandler } from "./api";
-import { contiguousSeq, highestSeq, lowestSeq, mergeMessages } from "./messages";
+import { ApiError, api, setToken, setUnauthorizedHandler } from "./api";
+import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages } from "./messages";
 import { ChatSocket, type SocketStatus } from "./socket";
 import type { ChatMessage, Conversation, Message, ServerEvent, User } from "./types";
 
@@ -25,6 +25,11 @@ type State = {
   logout: () => void;
   openConversation: (id: string | null) => Promise<void>;
   startDirectChat: (userId: string) => Promise<void>;
+  createGroup: (title: string, memberIds: string[]) => Promise<void>;
+  renameGroup: (id: string, title: string) => Promise<void>;
+  addMembers: (id: string, userIds: string[]) => Promise<void>;
+  removeMember: (id: string, userId: string) => Promise<void>;
+  leaveGroup: (id: string) => Promise<void>;
   loadOlder: (id: string) => Promise<void>;
   sendMessage: (conversationId: string, body: string) => void;
   retry: (clientMsgId: string) => void;
@@ -100,6 +105,32 @@ export const useChat = create<State>()((set, get) => ({
     const { conversation } = await api.openDirect(userId);
     upsertConversation(conversation);
     await get().openConversation(conversation.id);
+  },
+
+  async createGroup(title, memberIds) {
+    const { conversation } = await api.createGroup(title, memberIds);
+    upsertConversation(conversation);
+    await get().openConversation(conversation.id);
+  },
+
+  // For group changes the REST response updates this tab straight away; the
+  // conversation.updated and message.new events update everyone else.
+  async renameGroup(id, title) {
+    upsertConversation((await api.renameGroup(id, title)).conversation);
+  },
+
+  async addMembers(id, userIds) {
+    upsertConversation((await api.addMembers(id, userIds)).conversation);
+  },
+
+  async removeMember(id, userId) {
+    await api.removeMember(id, userId);
+    await refreshConversation(id);
+  },
+
+  async leaveGroup(id) {
+    await api.removeMember(id, get().me!.id);
+    forgetConversation(id);
   },
 
   async loadOlder(id) {
@@ -190,6 +221,10 @@ async function resync() {
 
   // 2. Refresh the chat list: new chats, unread counts and everyone's ticks.
   const { conversations } = await api.conversations();
+  const current = new Set(conversations.map((c) => c.id));
+  for (const id of Object.keys(useChat.getState().conversations)) {
+    if (!current.has(id)) forgetConversation(id); // removed from it while offline
+  }
   for (const c of conversations) upsertConversation(c);
 
   // 3. Fetch what we missed in every chat whose history we've loaded.
@@ -225,6 +260,9 @@ function catchUp(conversationId: string): Promise<void> {
         if (messages.length < 100) break;
         after = messages[messages.length - 1].seq;
       }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) forgetConversation(conversationId);
+      else throw err;
     } finally {
       catchingUp.delete(conversationId);
     }
@@ -248,7 +286,11 @@ async function handleEvent(event: ServerEvent) {
       const id = message.conversationId;
       // Someone started a new chat with us: fetch it so it appears in the list.
       if (!useChat.getState().conversations[id]) {
-        upsertConversation((await api.conversation(id)).conversation);
+        try {
+          upsertConversation((await api.conversation(id)).conversation);
+        } catch {
+          return; // already removed from it again
+        }
       }
       addMessages(id, [message]);
       bumpConversation(message);
@@ -290,6 +332,23 @@ async function handleEvent(event: ServerEvent) {
       return;
     }
 
+    case "presence":
+      // Update this person in every chat they share with us.
+      for (const c of Object.values(useChat.getState().conversations)) {
+        if (c.members.some((m) => m.id === event.userId)) {
+          updateMember(c.id, event.userId, { online: event.online, lastSeenAt: event.lastSeenAt });
+        }
+      }
+      return;
+
+    case "conversation.updated":
+      await refreshConversation(event.conversationId);
+      return;
+
+    case "conversation.removed":
+      forgetConversation(event.conversationId);
+      return;
+
     case "error":
       if (event.ref) updateMessage(event.ref, { status: "failed", error: event.message });
       else console.warn("Server error:", event);
@@ -305,8 +364,27 @@ function addMessages(conversationId: string, incoming: Message[]) {
   }));
 }
 
+async function refreshConversation(id: string) {
+  try {
+    upsertConversation((await api.conversation(id)).conversation);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) forgetConversation(id);
+  }
+}
+
+/** Drops a chat we are no longer in, closing it if it is open. */
+function forgetConversation(id: string) {
+  useChat.setState((s) => {
+    const { [id]: _c, ...conversations } = s.conversations;
+    const { [id]: _m, ...messages } = s.messages;
+    return { conversations, messages, activeId: s.activeId === id ? null : s.activeId };
+  });
+}
+
 function upsertConversation(conversation: Conversation) {
-  useChat.setState((s) => ({ conversations: { ...s.conversations, [conversation.id]: conversation } }));
+  useChat.setState((s) => ({
+    conversations: { ...s.conversations, [conversation.id]: mergeConversation(s.conversations[conversation.id], conversation) },
+  }));
 }
 
 function bumpConversation(message: Message) {

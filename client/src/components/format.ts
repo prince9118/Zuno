@@ -24,3 +24,13 @@ export function formatDay(iso: string) {
 export function formatClock(iso: string) {
   return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
+
+/** "last seen today at 10:22", "last seen yesterday at 18:05", "last seen 3 Dec 2026". */
+export function formatLastSeen(iso: string | null) {
+  if (!iso) return "offline";
+  const date = new Date(iso);
+  const offset = dayOffset(date);
+  if (offset === 0) return `last seen today at ${formatClock(iso)}`;
+  if (offset === 1) return `last seen yesterday at ${formatClock(iso)}`;
+  return `last seen ${date.toLocaleDateString([], { dateStyle: "medium" })}`;
+}

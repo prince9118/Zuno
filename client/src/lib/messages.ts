@@ -1,4 +1,4 @@
-import type { ChatMessage, Conversation, Message } from "./types";
+import type { ChatMessage, Conversation, Member, Message, SystemMeta } from "./types";
 
 /**
  * Merges server messages into a conversation's list.
@@ -86,4 +86,88 @@ export function conversationTitle(conversation: Conversation, myId: string): str
   if (conversation.title) return conversation.title;
   const others = conversation.members.filter((m) => m.id !== myId);
   return others.map((m) => m.name || m.email).join(", ") || "Just you";
+}
+
+export function isSystem(m: ChatMessage): m is Message & { status: "sent"; kind: "SYSTEM"; meta: SystemMeta } {
+  return m.status === "sent" && m.kind === "SYSTEM" && m.meta !== null;
+}
+
+/**
+ * Display name for a user mentioned in a system message: "You", their current
+ * name if they are still in the chat, otherwise the snapshot stored in the
+ * message (people who left or were removed).
+ */
+function nameFor(userId: string, meta: SystemMeta, members: Member[], myId: string) {
+  if (userId === myId) return "You";
+  const member = members.find((m) => m.id === userId);
+  return member ? member.name || member.email : (meta.names[userId] ?? "Someone");
+}
+
+function joinNames(names: string[]) {
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+export function systemText(message: Message & { meta: SystemMeta }, members: Member[], myId: string): string {
+  const { meta } = message;
+  const actor = nameFor(message.senderId, meta, members, myId);
+  switch (meta.action) {
+    case "created":
+      return `${actor} created the group "${meta.title}"`;
+    case "added":
+      return `${actor} added ${joinNames(meta.userIds.map((id) => nameFor(id, meta, members, myId)))}`;
+    case "removed":
+      return `${actor} removed ${joinNames(meta.userIds.map((id) => nameFor(id, meta, members, myId)))}`;
+    case "left":
+      return `${actor} left`;
+    case "renamed":
+      return `${actor} renamed the group to "${meta.title}"`;
+  }
+}
+
+/** One-line preview for the chat list. */
+export function previewText(conversation: Conversation, myId: string): string {
+  const last = conversation.lastMessage;
+  if (!last) return "No messages yet";
+  if (last.kind === "SYSTEM" && last.meta) return systemText({ ...last, meta: last.meta }, conversation.members, myId);
+  if (last.senderId === myId) return `You: ${last.body}`;
+  if (conversation.type === "GROUP") {
+    const sender = conversation.members.find((m) => m.id === last.senderId);
+    return `${sender ? (sender.name || sender.email).split(" ")[0] : "Someone"}: ${last.body}`;
+  }
+  return last.body;
+}
+
+/** The other person in a direct chat. */
+export function otherMember(conversation: Conversation, myId: string): Member | undefined {
+  return conversation.type === "DIRECT" ? conversation.members.find((m) => m.id !== myId) : undefined;
+}
+
+/**
+ * Combines a fresh server snapshot of a conversation with what we already hold.
+ *
+ * The snapshot wins for everything except values that only ever move forward:
+ * seq and the delivered/read markers. A snapshot can be older than local state
+ * (it was built before our own read receipt reached the server), and taking it
+ * as-is would bring back an unread badge for a chat that is open on screen.
+ */
+export function mergeConversation(prev: Conversation | undefined, next: Conversation): Conversation {
+  if (!prev) return next;
+  const newer = (prev.lastMessage?.seq ?? 0) > (next.lastMessage?.seq ?? 0) ? prev.lastMessage : next.lastMessage;
+  return {
+    ...next,
+    lastSeq: Math.max(prev.lastSeq, next.lastSeq),
+    lastMessage: newer,
+    updatedAt: newer === prev.lastMessage && prev.updatedAt > next.updatedAt ? prev.updatedAt : next.updatedAt,
+    members: next.members.map((m) => {
+      const old = prev.members.find((p) => p.id === m.id);
+      return old
+        ? {
+            ...m,
+            lastDeliveredSeq: Math.max(old.lastDeliveredSeq, m.lastDeliveredSeq),
+            lastReadSeq: Math.max(old.lastReadSeq, m.lastReadSeq),
+          }
+        : m;
+    }),
+  };
 }

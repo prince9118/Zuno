@@ -31,6 +31,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     },
   });
   const body = await res.json().catch(() => ({}));
+  if (res.status === 204) return undefined as T;
   if (!res.ok) {
     if (res.status === 401 && token) onUnauthorized();
     const message =
@@ -62,6 +63,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ userId }),
     }),
+
+  createGroup: (title: string, memberIds: string[]) =>
+    request<{ conversation: Conversation }>("/conversations/group", {
+      method: "POST",
+      body: JSON.stringify({ title, memberIds }),
+    }),
+
+  renameGroup: (id: string, title: string) =>
+    request<{ conversation: Conversation }>(`/conversations/${id}`, { method: "PATCH", body: JSON.stringify({ title }) }),
+
+  addMembers: (id: string, userIds: string[]) =>
+    request<{ conversation: Conversation }>(`/conversations/${id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ userIds }),
+    }),
+
+  /** Removing yourself means leaving the group. */
+  removeMember: (id: string, userId: string) =>
+    request<void>(`/conversations/${id}/members/${userId}`, { method: "DELETE" }),
 
   messages: (id: string, opts: { before?: number; after?: number; limit?: number } = {}) => {
     const params = new URLSearchParams();

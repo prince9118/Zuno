@@ -1,24 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
-import { api } from "../lib/api";
-import { conversationTitle, unreadCount } from "../lib/messages";
+import { useMemo, useState, type FormEvent } from "react";
+import { conversationTitle, otherMember, previewText, unreadCount } from "../lib/messages";
 import { useChat } from "../lib/store";
 import type { User } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { formatTime } from "./format";
+import { UserPicker } from "./UserPicker";
+import { useUserSearch } from "./useUserSearch";
+
+type Mode = "list" | "menu" | "new-chat" | "new-group";
 
 export function Sidebar() {
   const me = useChat((s) => s.me)!;
   const status = useChat((s) => s.status);
-  const conversations = useChat((s) => s.conversations);
-  const activeId = useChat((s) => s.activeId);
-  const typing = useChat((s) => s.typing);
-  const { openConversation, logout } = useChat.getState();
-  const [searching, setSearching] = useState(false);
-
-  const sorted = useMemo(
-    () => Object.values(conversations).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [conversations],
-  );
+  const [mode, setMode] = useState<Mode>("list");
 
   return (
     <aside className="sidebar">
@@ -28,73 +22,95 @@ export function Sidebar() {
           <div className="title">{me.name || me.email}</div>
           <div className={`status status-${status}`}>{statusLabel[status]}</div>
         </div>
-        <button className="icon" title="New chat" onClick={() => setSearching((v) => !v)}>
-          {searching ? "×" : "+"}
-        </button>
-        <button className="icon" title="Sign out" onClick={logout}>
+        <div className="menu-anchor">
+          <button
+            className="icon"
+            title={mode === "list" ? "New chat or group" : "Close"}
+            onClick={() => setMode(mode === "list" ? "menu" : "list")}
+          >
+            {mode === "list" ? "+" : "×"}
+          </button>
+          {mode === "menu" && (
+            <div className="menu" role="menu">
+              <button role="menuitem" onClick={() => setMode("new-chat")}>
+                New chat
+              </button>
+              <button role="menuitem" onClick={() => setMode("new-group")}>
+                New group
+              </button>
+            </div>
+          )}
+        </div>
+        <button className="icon" title="Sign out" onClick={useChat.getState().logout}>
           ⏻
         </button>
       </header>
 
-      {searching ? (
-        <NewChat onDone={() => setSearching(false)} />
-      ) : (
-        <ul className="chat-list">
-          {sorted.length === 0 && <li className="muted pad">No chats yet. Press + to start one.</li>}
-          {sorted.map((c) => {
-            const title = conversationTitle(c, me.id);
-            const isTyping = Object.keys(typing[c.id] ?? {}).length > 0;
-            const last = c.lastMessage;
-            return (
-              <li key={c.id}>
-                <button className={`chat-item ${c.id === activeId ? "active" : ""}`} onClick={() => openConversation(c.id)}>
-                  <Avatar name={title} />
-                  <div className="grow clip">
-                    <div className="row">
-                      <span className="title clip">{title}</span>
-                      {last && <span className="time">{formatTime(last.createdAt)}</span>}
-                    </div>
-                    <div className="row">
-                      <span className={`preview clip ${isTyping ? "typing" : ""}`}>
-                        {isTyping ? "typing…" : last ? `${last.senderId === me.id ? "You: " : ""}${last.body}` : "No messages yet"}
-                      </span>
-                      {unreadCount(c, me.id) > 0 && <span className="badge">{unreadCount(c, me.id)}</span>}
-                    </div>
-                  </div>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      {mode === "new-chat" && <NewChat onDone={() => setMode("list")} />}
+      {mode === "new-group" && <NewGroup onDone={() => setMode("list")} />}
+      {(mode === "list" || mode === "menu") && <ChatList />}
     </aside>
   );
 }
 
 const statusLabel = { online: "Connected", connecting: "Connecting…", offline: "Offline, reconnecting" };
 
-function NewChat({ onDone }: { onDone: () => void }) {
-  const startDirectChat = useChat((s) => s.startDirectChat);
-  const [q, setQ] = useState("");
-  const [results, setResults] = useState<User[]>([]);
+function ChatList() {
+  const me = useChat((s) => s.me)!;
+  const conversations = useChat((s) => s.conversations);
+  const activeId = useChat((s) => s.activeId);
+  const typing = useChat((s) => s.typing);
+  const openConversation = useChat((s) => s.openConversation);
 
-  // Debounced search: wait until typing pauses for 250ms before calling the API.
-  useEffect(() => {
-    if (q.trim().length < 2) return setResults([]);
-    let cancelled = false;
-    const t = setTimeout(async () => {
-      const { users } = await api.searchUsers(q.trim());
-      if (!cancelled) setResults(users);
-    }, 250);
-    return () => {
-      cancelled = true;
-      clearTimeout(t);
-    };
-  }, [q]);
+  const sorted = useMemo(
+    () => Object.values(conversations).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    [conversations],
+  );
 
   return (
-    <div className="new-chat">
-      <input autoFocus placeholder="Search by name or email" value={q} onChange={(e) => setQ(e.target.value)} />
+    <ul className="chat-list">
+      {sorted.length === 0 && <li className="muted pad">No chats yet. Press + to start one.</li>}
+      {sorted.map((c) => {
+        const title = conversationTitle(c, me.id);
+        const typers = Object.keys(typing[c.id] ?? {});
+        const unread = unreadCount(c, me.id);
+        const typingLabel =
+          c.type === "GROUP" && typers.length
+            ? `${c.members.find((m) => m.id === typers[0])?.name?.split(" ")[0] ?? "Someone"} is typing…`
+            : "typing…";
+        return (
+          <li key={c.id}>
+            <button className={`chat-item ${c.id === activeId ? "active" : ""}`} onClick={() => openConversation(c.id)}>
+              <Avatar name={title} group={c.type === "GROUP"} online={otherMember(c, me.id)?.online} />
+              <div className="grow clip">
+                <div className="row">
+                  <span className="title clip">{title}</span>
+                  {c.lastMessage && <span className="time">{formatTime(c.lastMessage.createdAt)}</span>}
+                </div>
+                <div className="row">
+                  <span className={`preview clip ${typers.length ? "typing" : ""}`}>
+                    {typers.length ? typingLabel : previewText(c, me.id)}
+                  </span>
+                  {unread > 0 && <span className="badge">{unread}</span>}
+                </div>
+              </div>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function NewChat({ onDone }: { onDone: () => void }) {
+  const startDirectChat = useChat((s) => s.startDirectChat);
+  const [query, setQuery] = useState("");
+  const { results, searched } = useUserSearch(query);
+
+  return (
+    <div className="panel-body">
+      <h3 className="panel-title">New chat</h3>
+      <input className="search" autoFocus placeholder="Search by name or email" value={query} onChange={(e) => setQuery(e.target.value)} />
       <ul className="chat-list">
         {results.map((u) => (
           <li key={u.id}>
@@ -113,8 +129,44 @@ function NewChat({ onDone }: { onDone: () => void }) {
             </button>
           </li>
         ))}
-        {q.trim().length >= 2 && results.length === 0 && <li className="muted pad">No one found</li>}
+        {searched && results.length === 0 && <li className="muted pad">No one found</li>}
       </ul>
     </div>
+  );
+}
+
+function NewGroup({ onDone }: { onDone: () => void }) {
+  const createGroup = useChat((s) => s.createGroup);
+  const [title, setTitle] = useState("");
+  const [members, setMembers] = useState<User[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await createGroup(title.trim(), members.map((m) => m.id));
+      onDone();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create the group");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="panel-body" onSubmit={onSubmit}>
+      <h3 className="panel-title">New group</h3>
+      <input className="search" autoFocus placeholder="Group name" value={title} maxLength={100} onChange={(e) => setTitle(e.target.value)} />
+      <UserPicker selected={members} onChange={setMembers} />
+      {error && <p className="error pad">{error}</p>}
+      <div className="panel-actions">
+        <button className="primary" type="submit" disabled={busy || !title.trim() || members.length === 0}>
+          {busy ? "Creating…" : `Create group${members.length ? ` (${members.length + 1})` : ""}`}
+        </button>
+      </div>
+    </form>
   );
 }
