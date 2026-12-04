@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { attachmentSchema } from "../services/uploads";
 
 // Every WebSocket frame is a JSON object with a `type`. Validating incoming
 // frames with zod means a malformed or malicious frame can never reach the
@@ -15,7 +16,9 @@ export const clientEvent = z.discriminatedUnion("type", [
     type: z.literal("message.send"),
     conversationId,
     clientMsgId: z.uuid(),
-    body: z.string().trim().min(1).max(4000),
+    // May be empty when there is an attachment (a photo with no caption).
+    body: z.string().trim().max(4000).default(""),
+    attachment: attachmentSchema.optional(),
   }),
   z.object({ type: z.literal("message.delivered"), conversationId, seq }),
   z.object({ type: z.literal("message.read"), conversationId, seq }),
@@ -36,6 +39,7 @@ export type WireMessage = {
   kind: "TEXT" | "SYSTEM";
   body: string;
   meta: unknown;
+  attachment: unknown;
   createdAt: Date;
 };
 

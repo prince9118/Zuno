@@ -93,6 +93,9 @@ model Message {
   // For SYSTEM messages: { action, userIds?, title?, names }. Clients render
   // the text from this; "names" is a snapshot for people no longer in the chat.
   meta           Json?
+  // An image or file stored in object storage: { key, name, contentType,
+  // size, width?, height? }. The bytes never pass through this server.
+  attachment     Json?
   createdAt      DateTime    @default(now())
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)

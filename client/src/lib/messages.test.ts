@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages, previewText, systemText, tickFor, unreadCount } from "./messages";
+import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
 import type { ChatMessage, Conversation, Message } from "./types";
 
 const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
@@ -10,6 +10,7 @@ const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
   clientMsgId,
   kind: "TEXT",
   body: `message ${seq}`,
+  attachment: null,
   meta: null,
   createdAt: new Date(seq * 1000).toISOString(),
 });
@@ -177,5 +178,16 @@ describe("mergeConversation", () => {
     expect(merged.members.map((m) => m.id)).toEqual(["me", "cat"]);
     expect(merged.members[0].lastReadSeq).toBe(5);
     expect(merged.members[1].online).toBe(true);
+  });
+});
+
+describe("messageText", () => {
+  const photo = { key: "k", name: "cat.png", contentType: "image/png", size: 10 };
+  const pdf = { key: "k", name: "report.pdf", contentType: "application/pdf", size: 10 };
+  test("labels photos and files, keeping a caption", () => {
+    expect(messageText({ body: "hi", attachment: null })).toBe("hi");
+    expect(messageText({ body: "", attachment: photo })).toBe("📷 Photo");
+    expect(messageText({ body: "look", attachment: photo })).toBe("📷 Photo · look");
+    expect(messageText({ body: "", attachment: pdf })).toBe("📎 report.pdf");
   });
 });

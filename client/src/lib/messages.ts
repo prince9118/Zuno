@@ -1,4 +1,5 @@
 import type { ChatMessage, Conversation, Member, Message, SystemMeta } from "./types";
+import { INLINE_IMAGE_TYPES } from "./uploads";
 
 /**
  * Merges server messages into a conversation's list.
@@ -130,12 +131,21 @@ export function previewText(conversation: Conversation, myId: string): string {
   const last = conversation.lastMessage;
   if (!last) return "No messages yet";
   if (last.kind === "SYSTEM" && last.meta) return systemText({ ...last, meta: last.meta }, conversation.members, myId);
-  if (last.senderId === myId) return `You: ${last.body}`;
+  const text = messageText(last);
+  if (last.senderId === myId) return `You: ${text}`;
   if (conversation.type === "GROUP") {
     const sender = conversation.members.find((m) => m.id === last.senderId);
-    return `${sender ? (sender.name || sender.email).split(" ")[0] : "Someone"}: ${last.body}`;
+    return `${sender ? (sender.name || sender.email).split(" ")[0] : "Someone"}: ${text}`;
   }
-  return last.body;
+  return text;
+}
+
+/** A one-line summary of a message's content, for the chat list. */
+export function messageText(message: { body: string; attachment?: { name: string; contentType: string } | null }) {
+  const a = message.attachment;
+  if (!a) return message.body;
+  const label = INLINE_IMAGE_TYPES.has(a.contentType) ? "📷 Photo" : `📎 ${a.name}`;
+  return message.body ? `${label} · ${message.body}` : label;
 }
 
 /** The other person in a direct chat. */

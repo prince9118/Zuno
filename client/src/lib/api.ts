@@ -83,6 +83,12 @@ export const api = {
   removeMember: (id: string, userId: string) =>
     request<void>(`/conversations/${id}/members/${userId}`, { method: "DELETE" }),
 
+  requestUpload: (data: { conversationId: string; name: string; contentType: string; size: number }) =>
+    request<{ key: string; url: string; expiresIn: number }>("/uploads", { method: "POST", body: JSON.stringify(data) }),
+
+  attachmentUrl: (conversationId: string, messageId: string) =>
+    request<{ url: string; expiresAt: string }>(`/conversations/${conversationId}/messages/${messageId}/attachment`),
+
   messages: (id: string, opts: { before?: number; after?: number; limit?: number } = {}) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(opts)) if (v !== undefined) params.set(k, String(v));

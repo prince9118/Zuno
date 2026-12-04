@@ -2,7 +2,8 @@ import { create } from "zustand";
 import { ApiError, api, setToken, setUnauthorizedHandler } from "./api";
 import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages } from "./messages";
 import { ChatSocket, type SocketStatus } from "./socket";
-import type { ChatMessage, Conversation, Message, ServerEvent, User } from "./types";
+import type { Attachment, ChatMessage, Conversation, Message, ServerEvent, User } from "./types";
+import { checkFile, imageSize, localPreviews, uploadFile } from "./uploads";
 
 const TOKEN_KEY = "zuno.token";
 const PAGE_SIZE = 50;
@@ -32,6 +33,8 @@ type State = {
   leaveGroup: (id: string) => Promise<void>;
   loadOlder: (id: string) => Promise<void>;
   sendMessage: (conversationId: string, body: string) => void;
+  /** Uploads a file, then sends it as a message with an optional caption. */
+  sendFile: (conversationId: string, file: File, caption?: string) => Promise<void>;
   retry: (clientMsgId: string) => void;
   notifyTyping: (conversationId: string) => void;
   markRead: (conversationId: string) => void;
@@ -46,6 +49,8 @@ const socket = new ChatSocket({
 });
 
 const lastTypingSent: Record<string, number> = {};
+/** Files of messages still sending, kept so a failed upload can be retried. */
+const pendingFiles = new Map<string, File>();
 
 export const useChat = create<State>()((set, get) => ({
   me: null,
@@ -162,11 +167,41 @@ export const useChat = create<State>()((set, get) => ({
     socket.send({ type: "message.send", conversationId, clientMsgId: message.clientMsgId, body });
   },
 
+  async sendFile(conversationId, file, caption = "") {
+    const me = get().me!;
+    const problem = checkFile(file);
+    const dimensions = await imageSize(file);
+    const clientMsgId = crypto.randomUUID();
+    const contentType = file.type || "application/octet-stream";
+    if (dimensions) localPreviews.set(clientMsgId, URL.createObjectURL(file));
+    const message: ChatMessage = {
+      status: problem ? "failed" : "pending",
+      error: problem ?? undefined,
+      conversationId,
+      senderId: me.id,
+      clientMsgId,
+      body: caption,
+      createdAt: new Date().toISOString(),
+      file: { name: file.name, contentType, size: file.size, ...dimensions },
+    };
+    set((s) => ({ messages: { ...s.messages, [conversationId]: [...(s.messages[conversationId] ?? []), message] } }));
+    if (problem) return;
+    pendingFiles.set(clientMsgId, file);
+    await uploadAndSend(clientMsgId);
+  },
+
   retry(clientMsgId) {
     const message = findMessage(clientMsgId);
     if (!message || message.status !== "failed") return;
+    // A file message whose upload failed, or whose upload the server refused,
+    // is uploaded again. The clientMsgId stays the same either way.
+    if (pendingFiles.has(clientMsgId)) {
+      void uploadAndSend(clientMsgId);
+      return;
+    }
+    if (message.file && !message.attachment) return; // the file is gone (page was reloaded)
     updateMessage(clientMsgId, { status: "pending", error: undefined });
-    socket.send({ type: "message.send", conversationId: message.conversationId, clientMsgId, body: message.body });
+    sendPending({ ...message, status: "pending" });
   },
 
   notifyTyping(conversationId) {
@@ -213,9 +248,8 @@ async function resync() {
   //    message that did reach the server before the drop is not stored twice.
   for (const list of Object.values(useChat.getState().messages)) {
     for (const m of list) {
-      if (m.status === "pending") {
-        socket.send({ type: "message.send", conversationId: m.conversationId, clientMsgId: m.clientMsgId, body: m.body });
-      }
+      // A file still uploading is sent by uploadAndSend once the upload is done.
+      if (m.status === "pending" && !m.uploading) sendPending(m);
     }
   }
 
@@ -277,6 +311,7 @@ async function handleEvent(event: ServerEvent) {
 
   switch (event.type) {
     case "message.ack":
+      pendingFiles.delete(event.clientMsgId);
       addMessages(event.message.conversationId, [event.message]);
       bumpConversation(event.message);
       return;
@@ -422,7 +457,52 @@ function findMessage(clientMsgId: string) {
   }
 }
 
-function updateMessage(clientMsgId: string, patch: { status: "pending" | "failed"; error?: string }) {
+type PendingPatch = {
+  status: "pending" | "failed";
+  error?: string;
+  attachment?: Attachment;
+  uploading?: boolean;
+  progress?: number;
+};
+
+function sendPending(m: Extract<ChatMessage, { status: "pending" | "failed" }>) {
+  socket.send({
+    type: "message.send",
+    conversationId: m.conversationId,
+    clientMsgId: m.clientMsgId,
+    body: m.body,
+    ...(m.attachment && { attachment: m.attachment }),
+  });
+}
+
+/**
+ * Uploads the file of a pending message, then sends the message. While the
+ * upload runs the message is "pending" with uploading set, which keeps
+ * resync() from sending it without its attachment.
+ */
+async function uploadAndSend(clientMsgId: string) {
+  const file = pendingFiles.get(clientMsgId);
+  const message = findMessage(clientMsgId);
+  if (!file || !message || message.status === "sent") return;
+  const f = message.file;
+  const dimensions = f?.width && f?.height ? { width: f.width, height: f.height } : undefined;
+  updateMessage(clientMsgId, { status: "pending", error: undefined, attachment: undefined, uploading: true, progress: 0 });
+
+  let attachment: Attachment;
+  try {
+    attachment = await uploadFile(message.conversationId, file, dimensions, (progress) =>
+      updateMessage(clientMsgId, { status: "pending", uploading: true, progress }),
+    );
+  } catch (err) {
+    updateMessage(clientMsgId, { status: "failed", uploading: false, error: (err as Error).message });
+    return;
+  }
+  updateMessage(clientMsgId, { status: "pending", uploading: false, progress: 1, attachment });
+  const ready = findMessage(clientMsgId);
+  if (ready && ready.status === "pending") sendPending(ready);
+}
+
+function updateMessage(clientMsgId: string, patch: PendingPatch) {
   const message = findMessage(clientMsgId);
   if (!message || message.status === "sent") return;
   const id = message.conversationId;

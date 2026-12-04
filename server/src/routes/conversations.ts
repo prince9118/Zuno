@@ -11,6 +11,7 @@ import {
   listConversations,
 } from "../services/conversations";
 import { addMembers, createGroup, MAX_GROUP_MEMBERS, removeMember, renameGroup } from "../services/groups";
+import { attachmentDownload } from "../services/uploads";
 
 const router = Router();
 router.use(requireAuth);
@@ -105,6 +106,13 @@ const messagesQuery = z
 router.get("/:id/messages", async (req, res) => {
   const query = messagesQuery.parse(req.query);
   res.json({ messages: await getMessages(res.locals.userId, req.params.id, query) });
+});
+
+
+// A short-lived link to a message's image or file. Fetched by the client when
+// it needs it, because <img src> cannot send an Authorization header.
+router.get("/:id/messages/:messageId/attachment", async (req, res) => {
+  res.json(await attachmentDownload(res.locals.userId, req.params.id, req.params.messageId));
 });
 
 export default router;

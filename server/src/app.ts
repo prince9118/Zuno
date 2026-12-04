@@ -4,6 +4,7 @@ import { HttpError } from "./errors";
 import type { Hub } from "./realtime/hub";
 import authRoutes from "./routes/auth";
 import conversationRoutes from "./routes/conversations";
+import uploadRoutes from "./routes/uploads";
 import userRoutes from "./routes/users";
 
 export function createApp(hub: Hub) {
@@ -18,6 +19,7 @@ export function createApp(hub: Hub) {
   app.use("/api/auth", authRoutes);
   app.use("/api/users", userRoutes);
   app.use("/api/conversations", conversationRoutes);
+  app.use("/api/uploads", uploadRoutes);
   app.use(errorHandler);
   return app;
 }

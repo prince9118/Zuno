@@ -1,7 +1,8 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { conversationTitle, isSystem, otherMember, systemText, tickFor, type Tick } from "../lib/messages";
 import { useChat } from "../lib/store";
 import type { ChatMessage } from "../lib/types";
+import { AttachmentView } from "./AttachmentView";
 import { Avatar } from "./Avatar";
 import { formatClock, formatDay, formatLastSeen } from "./format";
 import { GroupInfo } from "./GroupInfo";
@@ -119,7 +120,8 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
                     {isGroup && !mine && (
                       <div className="sender">{senderName(conversation.members, m.senderId)}</div>
                     )}
-                    <span className="body">{m.body}</span>
+                    <AttachmentView message={m} />
+                    {m.body && <span className="body">{m.body}</span>}
                     <span className="meta">
                       {formatClock(m.createdAt)}
                       {mine && <Ticks tick={tickFor(m, conversation, me.id)} />}
@@ -166,8 +168,27 @@ function Ticks({ tick }: { tick: Tick }) {
 }
 
 function Composer({ conversationId, onSent }: { conversationId: string; onSent: () => void }) {
-  const { sendMessage, notifyTyping } = useChat.getState();
+  const { sendMessage, sendFile, notifyTyping } = useChat.getState();
   const [text, setText] = useState("");
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  // The text being typed becomes the caption of the file.
+  function attach(files: FileList | File[]) {
+    const list = Array.from(files);
+    if (!list.length) return;
+    const caption = text.trim();
+    list.forEach((file, i) => void sendFile(conversationId, file, i === 0 ? caption : ""));
+    setText("");
+    onSent();
+  }
+
+  function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const files = Array.from(e.clipboardData.files);
+    if (files.length) {
+      e.preventDefault();
+      attach(files);
+    }
+  }
 
   function submit() {
     const body = text.trim();
@@ -193,8 +214,23 @@ function Composer({ conversationId, onSent }: { conversationId: string; onSent: 
         submit();
       }}
     >
+      <input
+        ref={fileInput}
+        type="file"
+        multiple
+        hidden
+        data-testid="file-input"
+        onChange={(e) => {
+          attach(e.target.files ?? []);
+          e.target.value = "";
+        }}
+      />
+      <button type="button" className="attach" title="Attach a photo or file" onClick={() => fileInput.current?.click()}>
+        📎
+      </button>
       <textarea
         rows={1}
+        onPaste={onPaste}
         placeholder="Type a message"
         value={text}
         maxLength={4000}

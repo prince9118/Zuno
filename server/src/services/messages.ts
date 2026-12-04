@@ -1,8 +1,10 @@
 import { Prisma } from "../../generated/prisma/client";
 import { prisma } from "../db";
+import { badRequest } from "../errors";
 import { assertMember } from "./conversations";
+import { verifyAttachment, type Attachment } from "./uploads";
 
-export type SendInput = { conversationId: string; clientMsgId: string; body: string };
+export type SendInput = { conversationId: string; clientMsgId: string; body: string; attachment?: Attachment };
 
 /**
  * Stores a message and gives it the next seq in its conversation.
@@ -16,6 +18,9 @@ export async function sendMessage(senderId: string, input: SendInput) {
 
   const existing = await findByClientId(senderId, input.clientMsgId);
   if (existing) return { message: existing, duplicate: true };
+
+  if (!input.body && !input.attachment) throw badRequest("A message needs text or an attachment");
+  if (input.attachment) await verifyAttachment(senderId, input.conversationId, input.attachment);
 
   try {
     const message = await prisma.$transaction(async (tx) => {
@@ -32,6 +37,7 @@ export async function sendMessage(senderId: string, input: SendInput) {
           conversationId: input.conversationId,
           clientMsgId: input.clientMsgId,
           body: input.body,
+          attachment: input.attachment,
           senderId,
           seq,
         },

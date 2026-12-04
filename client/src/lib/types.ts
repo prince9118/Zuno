@@ -11,6 +11,16 @@ export type Member = User & {
   lastReadSeq: number;
 };
 
+/** An image or file in object storage. Fetch a download link with api.attachmentUrl. */
+export type Attachment = {
+  key: string;
+  name: string;
+  contentType: string;
+  size: number;
+  width?: number;
+  height?: number;
+};
+
 export type Message = {
   id: string;
   conversationId: string;
@@ -20,6 +30,7 @@ export type Message = {
   kind: "TEXT" | "SYSTEM";
   body: string;
   meta: SystemMeta | null;
+  attachment: Attachment | null;
   createdAt: string;
 };
 
@@ -55,6 +66,14 @@ export type ChatMessage =
       body: string;
       createdAt: string;
       error?: string;
+      /** Set once the file is uploaded; the message is then sent like any other. */
+      attachment?: Attachment;
+      /** True while the file is still being uploaded to storage. */
+      uploading?: boolean;
+      /** Upload progress, 0 to 1. */
+      progress?: number;
+      /** Shown while uploading, so a photo appears instantly. */
+      file?: { name: string; contentType: string; size: number; width?: number; height?: number };
     };
 
 export type ServerEvent =
@@ -69,6 +88,6 @@ export type ServerEvent =
   | { type: "error"; code: string; message: string; ref?: string };
 
 export type ClientEvent =
-  | { type: "message.send"; conversationId: string; clientMsgId: string; body: string }
+  | { type: "message.send"; conversationId: string; clientMsgId: string; body: string; attachment?: Attachment }
   | { type: "message.delivered" | "message.read"; conversationId: string; seq: number }
   | { type: "typing"; conversationId: string };
