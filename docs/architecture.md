@@ -13,11 +13,14 @@ This document explains how Zuno is built and why: the parts of the system, how a
 7. [Client sync: offline, reconnects and gaps](#7-client-sync-offline-reconnects-and-gaps)
 8. [Presence and last seen](#8-presence-and-last-seen)
 9. [Group chats](#9-group-chats)
-10. [Security](#10-security)
-11. [Limits](#11-limits)
-12. [Testing](#12-testing)
-13. [Design decisions](#13-design-decisions)
-14. [Known limitations and roadmap](#14-known-limitations-and-roadmap)
+10. [Running several server instances](#10-running-several-server-instances)
+11. [Photos and files](#11-photos-and-files)
+12. [Push notifications](#12-push-notifications)
+13. [Security](#13-security)
+14. [Limits](#14-limits)
+15. [Testing](#15-testing)
+16. [Design decisions](#16-design-decisions)
+17. [Known limitations and roadmap](#17-known-limitations-and-roadmap)
 
 ---
 
@@ -39,21 +42,30 @@ flowchart LR
         Store --> Api[API client]
     end
 
-    subgraph Server["Server (Bun)"]
+    subgraph Server["Server instances (Bun), any number"]
         Express[Express REST API]
         WS[WebSocket server /ws]
-        Services[Services: conversations, messages]
-        Registry[(Connection registry, in memory)]
+        Services[Services: conversations, messages, groups, uploads, push]
+        Hub[Hub: this instance's sockets]
         Express --> Services
         WS --> Services
-        WS --- Registry
+        WS --- Hub
     end
 
     DB[(PostgreSQL)]
+    Redis[(Redis: Pub/Sub + presence)]
+    S3[(S3-compatible storage)]
+    PushSvc[Browser push service]
+    SW[Service worker]
 
     Api -- "HTTPS: /api/*" --> Express
     Socket -- "WebSocket: /ws" --> WS
     Services -- Prisma --> DB
+    Hub <--> Redis
+    Store -- "PUT / GET with presigned URLs" --> S3
+    Services -- "check uploaded objects" --> S3
+    Services -- "Web Push" --> PushSvc
+    PushSvc --> SW
 ```
 
 The system uses two channels, each for what it is good at:
@@ -62,6 +74,8 @@ The system uses two channels, each for what it is good at:
 |---|---|---|
 | **REST** (`/api/*`) | Sign-in, the chat list, opening a chat, message history, catch-up after reconnecting | Request/response data that can be cached, paginated and retried safely |
 | **WebSocket** (`/ws`) | Sending messages, live delivery, receipts, typing, heartbeats | The server needs to push to the client without being asked |
+| **Object storage** (presigned URLs) | Uploading and downloading photos and files | File bytes go straight between the browser and storage, never through our server or the WebSocket |
+| **Web Push** | Notifying people who don't have the app open | The only way to reach a browser with no open connection |
 
 In development, Vite serves the client on port 5173 and forwards `/api` and `/ws` to the server on port 4000. The browser therefore talks to a single origin, so no CORS setup is needed, and the client uses the same relative URLs in development and production.
 
@@ -86,20 +100,31 @@ server/
   src/index.ts                   starts HTTP + WebSocket on one port
   src/app.ts                     Express app, routes, error handler
   src/auth.ts                    JWT sign and verify
-  src/routes/                    auth, users, conversations (REST)
-  src/services/                  conversations.ts, messages.ts, groups.ts (business rules)
+  src/storage.ts                 S3 client: presigned URLs, checking and deleting objects
+  src/push.ts                    Web Push sender (VAPID)
+  src/context.ts                 hubOf(req): the hub, for REST routes
+  src/routes/                    auth, users, conversations, uploads, push (REST)
+  src/services/                  conversations, messages, groups, uploads, push (business rules)
   src/realtime/protocol.ts       zod schemas for every WebSocket event
   src/realtime/server.ts         auth, heartbeat, rate limiting, event handlers
-  src/realtime/connections.ts    which sockets belong to which user
+  src/realtime/hub.ts            this instance's sockets; Bus and PresenceStore interfaces, in-memory versions
+  src/realtime/redis.ts          Redis versions: Pub/Sub bus, presence in sorted sets
   src/realtime/presence.ts       online / last seen, with a grace period
-  tests/                         end-to-end tests: chat, groups, presence (shared helpers.ts)
+  docker-compose.yml             Postgres, Redis, SeaweedFS (S3) and the server
+  tests/                         end-to-end tests: chat, groups, presence, scaling, media, push
 
 client/
   src/lib/api.ts                 REST client
   src/lib/socket.ts              WebSocket: reconnect, backoff, heartbeat
   src/lib/store.ts               app state, event handling, outbox, catch-up
   src/lib/messages.ts            pure logic: merging, gaps, ticks, unread counts, system message text
-  src/components/                AuthScreen, Sidebar, ChatWindow, GroupInfo, UserPicker, ...
+  src/lib/uploads.ts             uploads with progress, cached download links
+  src/lib/push.ts                service worker registration, subscribing to push
+  src/components/                AuthScreen, Sidebar, ChatWindow, AttachmentView, GroupInfo, ...
+  public/sw.js                   service worker: shows notifications, opens chats
+
+e2e/
+  tests/                         Playwright browser tests in real Chrome
 
 docs/
   architecture.md                this document
@@ -114,6 +139,7 @@ erDiagram
     Conversation ||--o{ ConversationMember : has
     Conversation ||--o{ Message : contains
     User ||--o{ Message : sends
+    User ||--o{ PushSubscription : "gets pushes on"
 
     User {
         uuid id PK
@@ -145,6 +171,14 @@ erDiagram
         enum kind "TEXT or SYSTEM"
         string body
         json meta "SYSTEM only"
+        json attachment "photo or file, optional"
+    }
+    PushSubscription {
+        uuid id PK
+        uuid userId
+        string endpoint UK
+        string p256dh
+        string auth
     }
 ```
 
@@ -163,6 +197,8 @@ What each design choice is for:
 - **`joinedSeq`** is the conversation's `lastSeq` when the member joined. History queries return only messages after it, so people added to a group see nothing from before they joined (see [9](#9-group-chats)).
 - **`Message.kind` and `meta`**: group changes ("Alice added Bob") are stored as `SYSTEM` messages in the same seq timeline as normal messages (see [9.2](#92-changes-are-messages)).
 - **`User.lastSeenAt`** is written when a user's last connection closes (see [8](#8-presence-and-last-seen)).
+- **`Message.attachment`** describes a photo or file in object storage: its key, name, type, size and, for photos, width and height. The bytes are never in the database (see [11](#11-photos-and-files)).
+- **`PushSubscription`** is one browser that accepted notifications. The endpoint is unique, so a browser belongs to one user at a time (see [12](#12-push-notifications)).
 
 ## 5. Life of a message
 
@@ -308,11 +344,11 @@ sequenceDiagram
 
 Design points ([presence.ts](../server/src/realtime/presence.ts)):
 
-- **Transitions, not sockets.** `addConnection` and `removeConnection` report whether this was the user's first or last socket. A second tab, or closing one of two tabs, announces nothing.
+- **Transitions, not sockets.** Adding and removing a connection reports how many the user has left, across all server instances. Only the first and the last count: a second tab, or closing one of two tabs, announces nothing.
 - **Grace period.** Going offline is announced only after 5 seconds without a new socket. Without it, every page refresh would flash "last seen just now" to all of a user's contacts.
 - **Only contacts are told.** Presence goes only to people who share at least one conversation with the user, and `lastSeenAt` is only visible in the member lists of shared conversations.
 - **Snapshot plus events.** Conversation summaries include each member's `online` and `lastSeenAt`, so a client that reconnects gets the current state from its chat list refresh, and live `presence` events keep it current after that.
-- **Why not Redis yet?** With one server process, the in-memory connection registry knows exactly who is connected. Redis (keys with a TTL, refreshed by the heartbeat) becomes necessary once there are several processes and none of them sees every connection. That change belongs with the move to Pub/Sub ([14](#14-known-limitations-and-roadmap)), and only `presence.ts` has to change.
+- **Where connections are counted.** With one process, an in-memory map is exact. With several, no process sees every connection, so they are counted in Redis (see [10.2](#102-presence-across-instances)).
 
 ## 9. Group chats
 
@@ -356,7 +392,110 @@ After a change, the server sends members:
 
 A removed member gets `conversation.removed` instead, and their client drops the chat. If they were offline, the chat-list refresh on reconnect no longer includes it and the client drops it then. New groups reach other members as a `message.new` for a conversation the client does not know yet, which it then fetches. That is the same path as a stranger's first DM.
 
-## 10. Security
+## 10. Running several server instances
+
+One process can hold tens of thousands of sockets, but a real deployment runs several: for more capacity, and so a restart or crash doesn't disconnect everyone. Behind a load balancer, Alice may be connected to instance 1 and Bob to instance 2, so instance 1 cannot hand Alice's message to Bob's socket itself.
+
+### 10.1 Pub/Sub between instances
+
+```mermaid
+flowchart LR
+    A[Alice] --> S1[Instance 1]
+    B[Bob] --> S2[Instance 2]
+    B2[Bob, 2nd tab] --> S1
+    S1 -- "publish {userIds, event}" --> R[(Redis channel zuno:events)]
+    R -- every instance is subscribed --> S1
+    R --> S2
+    S2 --> B
+    S1 --> B2
+```
+
+Everything that sends to users goes through one call, `hub.sendToUsers(userIds, event, exceptConnId)` ([hub.ts](../server/src/realtime/hub.ts)). The hub publishes an envelope on a **bus**. Every instance receives every envelope and delivers it to whichever of those users' sockets it holds. `exceptConnId` skips the socket that sent the message, which may be on any instance.
+
+There are two bus implementations behind one interface:
+
+| | Bus | Presence store |
+|---|---|---|
+| One process (no `REDIS_URL`) | `LocalBus`: calls the local delivery directly | `LocalPresenceStore`: in-memory map |
+| Several (`REDIS_URL` set) | `RedisBus`: Redis Pub/Sub, one publisher and one subscriber connection | `RedisPresenceStore`: sorted sets in Redis |
+
+Nothing else in the server knows which one is running. The scaling tests start two hubs in one test process, connected through the real Redis, with users on different instances.
+
+Redis Pub/Sub is fire-and-forget: an instance that is briefly disconnected from Redis misses events. That is acceptable here because Pub/Sub only carries *live* delivery. Messages are stored in Postgres first, and clients catch up from their last gap-free seq after any reconnect ([7.3](#73-catch-up-from-the-last-gap-free-point)), so a missed live event delays a message but never loses it. A durable queue (Redis Streams, Kafka) would be needed only if the bus itself had to guarantee delivery.
+
+### 10.2 Presence across instances
+
+Each user has a sorted set `zuno:presence:<userId>`. Members are connection ids, and scores are the time of that connection's last heartbeat. Adding and removing a connection are small Lua scripts (run with `EVAL`), so "add, then count" is atomic and two instances can't both decide they saw the user's first connection.
+
+An instance that crashes can't remove its connections. The heartbeat (every 30 s) refreshes each connection's score, and counting ignores entries older than 90 s, so users of a crashed instance go offline within about a minute and a half instead of staying online forever. The scripts also delete those stale entries.
+
+## 11. Photos and files
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant St as Object storage (S3)
+    participant B as Bob
+
+    C->>S: POST /api/uploads {conversationId, name, contentType, size}
+    S->>S: member? type and size allowed?
+    S-->>C: {key, url} (presigned PUT, valid 5 min)
+    C->>St: PUT url (the file, with progress)
+    C->>S: message.send {clientMsgId, body, attachment {key, ...}}
+    S->>St: HEAD key: real size and type
+    S->>S: store message (seq) as usual
+    S-->>B: message.new {message with attachment}
+    B->>S: GET /api/conversations/:id/messages/:messageId/attachment
+    S-->>B: {url} (presigned GET, valid 1 h)
+    B->>St: GET url
+```
+
+Design points ([services/uploads.ts](../server/src/services/uploads.ts)):
+
+- **Bytes never pass through our server.** The server signs a URL and the browser uploads straight to storage. Our server stays small and fast whatever the file size, and the WebSocket only carries a short description of the file.
+- **A presigned URL doesn't limit what is uploaded.** Someone can request a URL for a 1 KB PNG and upload 2 GB of HTML with it. So before storing a message, the server looks at the stored object. Its size and type must match what was declared and allowed, or the object is deleted and the message refused. Only the object can be trusted, not what the client says about it.
+- **Keys are scoped.** Keys look like `conversations/<conversationId>/<userId>/<uuid>/<name>`, and a message may only refer to the sender's own uploads for that conversation. Nobody can attach someone else's file, or a file from another chat.
+- **Downloads are checked like messages.** The download link comes from an endpoint that checks membership and `joinedSeq`, so people added to a group later can't fetch older files either. Links expire after an hour; the client caches them and asks again shortly before they run out. Fetching links from an endpoint is necessary because an `<img>` tag can't send an `Authorization` header.
+- **Only images are shown inline.** JPEG, PNG, GIF and WebP up to 10 MB are displayed; anything else (up to 25 MB) is served with `Content-Disposition: attachment`. An uploaded HTML file must never be opened as a page on a domain the user trusts.
+- **No layout jumps.** The client sends a photo's width and height with the message, so every device reserves the right space before the image loads.
+- **Uploads fit the existing guarantees.** A file message is a pending message like any other, with the same `clientMsgId`. While the file uploads, the outbox does not send it. If the upload fails, the bubble offers a retry, which uploads again and then sends with the same `clientMsgId`, so a retry still can't create a duplicate.
+
+Locally, [SeaweedFS](https://github.com/seaweedfs/seaweedfs) provides the S3 API in Docker. In production any S3-compatible service works (AWS S3, Cloudflare R2, MinIO). The server uses Bun's built-in S3 client. It signs URLs with the public endpoint (`S3_PUBLIC_ENDPOINT`, what browsers can reach) and inspects objects through the internal one (`S3_ENDPOINT`), because in Docker these differ.
+
+## 12. Push notifications
+
+```mermaid
+sequenceDiagram
+    participant B as Bob's browser
+    participant SW as Bob's service worker
+    participant S as Server
+    participant P as Push service (Google, Mozilla, Apple)
+
+    B->>SW: register /sw.js
+    B->>P: subscribe(VAPID public key)
+    P-->>B: subscription {endpoint, keys}
+    B->>S: POST /api/push/subscriptions
+    Note over B: Bob closes the tab
+    S->>S: message for Bob; Bob has no connection on any instance
+    S->>P: POST endpoint (payload encrypted for Bob's browser, signed with VAPID)
+    P->>SW: push event
+    SW->>SW: showNotification("Alice", "are you there?")
+    Note over SW: Bob clicks it
+    SW->>B: open /?chat=<id> (or focus an open tab and switch chat)
+```
+
+- **Only people with no connection are notified.** After a message is stored and delivered, the server asks the presence store which members have no open connection on any instance, and pushes only to them. The grace period doesn't apply here: someone who closed the tab a second ago should be notified.
+- **The push service can't read messages.** Web Push encrypts the payload for the browser's keys, and VAPID signs the request so the push service knows it comes from us. The payload carries the title, a preview of at most 120 characters and the chat id.
+- **One notification per chat.** Notifications use the chat id as their `tag`, so a newer message replaces the older notification instead of stacking.
+- **Never in the way of messaging.** Pushes are sent after the message is acked and delivered, without waiting, and errors are logged, never thrown.
+- **Dead subscriptions are removed.** When the push service answers 404 or 410, the browser has unsubscribed or the subscription expired, and the row is deleted.
+- **A browser belongs to one person.** Subscribing upserts by endpoint, so if Cat signs in on a browser Bob used, Bob's notifications stop there. Signing out deletes the subscription and unsubscribes the browser.
+- **Turned on with a click.** Browsers only show the permission prompt in response to a user action, so notifications are enabled from the menu, never on page load.
+
+VAPID keys come from `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` (`bunx web-push generate-vapid-keys`). Without them, push is off and the menu says so.
+
+## 13. Security
 
 | Concern | How it is handled |
 |---|---|
@@ -365,9 +504,11 @@ A removed member gets `conversation.removed` instead, and their client drops the
 | Authorization | `assertMember()` runs on **every** route and WebSocket event that touches a conversation. Non-members get "not found" rather than "forbidden", so ids cannot be probed for existence |
 | Input validation | zod validates every REST body and query, and every WebSocket frame, before it reaches the services |
 | Abuse | WebSocket token bucket (10 events/s, burst 20), 16 KB frame limit, 100 KB JSON body limit, 4000-character messages, 5 s to authenticate |
+| Files | Uploads are scoped to the sender and conversation, checked against the stored object before use, and downloaded through short-lived signed links after a membership check. Only images are shown inline; everything else downloads as an attachment |
+| Push | Payloads are encrypted for the receiving browser. Subscriptions are deleted on sign-out and moved, not shared, when someone else subscribes on the same browser |
 | Token storage (client) | `localStorage`, so a refresh keeps you signed in. Trade-off: any script on the page can read it, so an XSS bug would leak it. An httpOnly cookie avoids that but needs CSRF protection. React's escaping of rendered text is the main XSS defence today |
 
-## 11. Limits
+## 14. Limits
 
 | Limit | Value | Where |
 |---|---|---|
@@ -383,18 +524,25 @@ A removed member gets `conversation.removed` instead, and their client drops the
 | Token lifetime | 7 days | `auth.ts` |
 | Group size | 100 members | `services/groups.ts` |
 | Offline grace period | 5 s before "last seen" is announced | `realtime/presence.ts` |
+| Presence entry without heartbeat | ignored after 90 s | `realtime/redis.ts` |
+| Photo (JPEG, PNG, GIF, WebP) | 10 MB | `services/uploads.ts` |
+| Other files | 25 MB | `services/uploads.ts` |
+| Upload URL / download link | valid 5 min / 1 h | `storage.ts` |
+| Push preview | 120 characters; kept by the push service for 24 h | `services/push.ts`, `push.ts` |
 
-## 12. Testing
+## 15. Testing
 
 | Layer | What runs | Covers |
 |---|---|---|
-| Server end-to-end (`server/tests`, 27 tests) | A real HTTP server, real WebSocket clients and the docker-compose Postgres | Send/ack/deliver, retry deduplication, ordering of rapid sends, receipts and unread counts, outsiders blocked on REST and WebSocket, pagination, ping/pong, concurrent DM creation; groups (roles, history hidden from new members, removal, admin handover, rename); presence (online/offline, grace period, multiple tabs, privacy) |
-| Client unit (`client/src/lib/*.test.ts`, 17 tests) | Pure functions | Merging and deduplication, ack replacing pending, gap detection, ticks in DMs and groups, unread counts, system message text, forward-only conversation merging |
-| Browser (manual scripts, not in the repo yet) | Two and three Chrome sessions driven by Playwright | Typing, all three ticks, offline sending, outbox flush, catch-up, no duplicate bubbles, session kept across refresh, phone layout; creating, managing and leaving groups through the UI; online and last-seen in the header |
+| Server end-to-end (`server/tests`, 49 tests) | A real HTTP server, real WebSocket clients, and the docker-compose Postgres, Redis and S3 | Send/ack/deliver, retry deduplication, ordering of rapid sends, receipts and unread counts, outsiders blocked on REST and WebSocket, pagination, ping/pong, concurrent DM creation; groups (roles, history hidden from new members, removal, admin handover, rename); presence (grace period, multiple tabs, privacy); two instances through Redis (delivery, receipts, typing, presence, crashed instances); uploads (size and type tampering, foreign keys, late joiners); push (who is notified, dead subscriptions, shared browsers, failures) |
+| Client unit (`client/src/lib/*.test.ts`, 18 tests) | Pure functions | Merging and deduplication, ack replacing pending, gap detection, ticks in DMs and groups, unread counts, system message and attachment text, forward-only conversation merging |
+| Browser (`e2e/`, Playwright, 4 tests) | Two and three real Chrome sessions against the real stack | Typing, all three ticks, offline sending, outbox flush, catch-up, no duplicate bubbles, session kept across refresh, phone layout; groups through the UI; online and last seen; photos and files end to end; push notifications through Chrome's real push service (opt-in, needs internet) |
+
+The scaling tests include a negative control: the same two hubs *without* Redis do not deliver to each other, which shows the tests really exercise the bus. The push tests replace the sender with a fake, since there is no push service in CI; the browser test covers the real one.
 
 Every concurrency bug described in this document was found by one of these tests, not by reading code. That is the main argument for testing against a real database and real sockets instead of mocks.
 
-## 13. Design decisions
+## 16. Design decisions
 
 | Decision | Alternatives | Why this one |
 |---|---|---|
@@ -407,23 +555,16 @@ Every concurrency bug described in this document was found by one of these tests
 | Derived unread counts and ticks | Stored counters | Cannot drift out of sync |
 | Group changes as SYSTEM messages in the seq timeline | A separate audit or events table | Changes arrive in order with the messages around them, and catch-up needs no second mechanism |
 | `joinedSeq` per member | Show new members the full history | Matches what people expect from a group: joining doesn't reveal earlier conversation |
-| Presence from the in-memory registry, with a 5 s grace period | Redis TTL keys now | Exact for one process and no extra infrastructure; Redis is needed with several processes, together with Pub/Sub |
+| Presence with a 5 s grace period, counted in memory or in Redis | One TTL key per user | A sorted set per user counts each connection separately, so one tab closing can't mark someone offline who still has another tab open; stale entries expire individually |
+| Redis Pub/Sub between instances | Sticky sessions only, Redis Streams, Kafka | Every instance must reach every user, so stickiness alone isn't enough. Live delivery can tolerate a lost event because Postgres plus catch-up guarantee delivery |
+| Presigned uploads straight to storage | Uploading through the server or the WebSocket | The server never handles file bytes; storage does what it's built for |
+| Check the stored object when the message is sent | Trust the client's description | A presigned URL doesn't enforce size or type |
+| Web Push with VAPID | Polling, a native app, third-party notification services | Standard in all major browsers, works with the tab closed, and the payload is encrypted end to end to the browser |
 | Zustand plus pure helper functions | Redux, TanStack Query, React context | Small, with the real-time logic visible in one place; the helpers are unit-testable |
 
-## 14. Known limitations and roadmap
+## 17. Known limitations and roadmap
 
-**Single server process.** The connection registry ([connections.ts](../server/src/realtime/connections.ts)) is an in-memory map, so all users must be connected to the same process. To run several instances behind a load balancer, each instance would publish events through **Redis Pub/Sub** (or Streams) and deliver only to its own sockets.
-
-```mermaid
-flowchart LR
-    A[Alice] --> S1[Server 1]
-    B[Bob] --> S2[Server 2]
-    S1 -- publish user:bob --> R[(Redis)]
-    R -- subscribed --> S2
-    S2 --> B
-```
-
-Other known gaps:
+Known gaps:
 
 - The outbox lives in memory: pending messages are lost if the tab is closed while offline. Persisting it in IndexedDB would fix this.
 - Delivery is acknowledged for a chat's latest seq when the chat list is refreshed, even if that chat's messages have not been downloaded yet.
@@ -431,12 +572,10 @@ Other known gaps:
 - Client and server types are kept in step by hand.
 - Removed members lose access to the group's whole history, not just to new messages.
 - Presence is not shown for groups, only in direct chats and in group member lists.
+- A file is uploaded before its message is sent. If the message is never sent (the tab closes, or the server refuses it), the object stays in storage. A storage lifecycle rule, or a cleanup job for keys no message refers to, would remove them.
+- Files are deleted with neither their message nor their conversation, and photos are not resized: every device downloads the original. Thumbnails generated after upload would save data on phones.
+- Push notifications are skipped while any of a user's devices is connected, so a phone doesn't get a notification while the laptop is open.
 
-Planned next, in order:
+Planned next: **end-to-end encryption** with the Signal protocol through `libsignal`, never hand-written crypto. It changes most of the design: the server would store only ciphertext, so it could no longer check what is sent, build notification previews or search messages, and every device would need its own keys. It is a separate project rather than a feature.
 
-1. **Media:** presigned uploads to object storage (MinIO locally, S3 or R2 in production), so files never pass through the WebSocket
-2. **Push notifications** (Web Push) for users with no open connection
-3. **Horizontal scaling** with Redis Pub/Sub, as above, with presence moved to Redis at the same time
-4. **End-to-end encryption** using the Signal protocol through `libsignal`, never hand-written crypto
-
-Done: presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)).
+Done: presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)), several server instances ([10](#10-running-several-server-instances)), photos and files ([11](#11-photos-and-files)), push notifications ([12](#12-push-notifications)).

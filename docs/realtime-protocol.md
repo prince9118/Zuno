@@ -16,7 +16,7 @@ The server pings every 30 seconds to drop dead clients; browsers answer these au
 
 | type | fields | meaning |
 |---|---|---|
-| `message.send` | `conversationId`, `clientMsgId` (UUID you generate), `body` (1–4000 chars) | Send a message |
+| `message.send` | `conversationId`, `clientMsgId` (UUID you generate), `body` (up to 4000 chars), `attachment?` | Send a message. It needs text, an attachment, or both. Upload the file first (see [Photos and files](#photos-and-files)) |
 | `message.delivered` | `conversationId`, `seq` | This device has received messages up to `seq` |
 | `message.read` | `conversationId`, `seq` | The user has seen messages up to `seq` (also counts as delivered) |
 | `typing` | `conversationId` | The user is typing. Send at most once every 2–3 seconds |
@@ -47,6 +47,7 @@ Clients may send at most 10 events per second (bursts of up to 20 are allowed).
   "kind": "TEXT",
   "body": "hello",
   "meta": null,
+  "attachment": null,
   "createdAt": "2026-12-04T10:22:00.000Z"
 }
 ```
@@ -63,6 +64,21 @@ Clients may send at most 10 events per second (bursts of up to 20 are allowed).
 
 Every `meta` also has `names`: `{ userId: name }` for each person it mentions, captured when it was written. Prefer a person's current name from the member list, and fall back to `names` for people who are no longer in the conversation.
 
+## Photos and files
+
+1. `POST /api/uploads` with `{ conversationId, name, contentType, size }`. The answer is `{ key, url, expiresIn }`.
+2. `PUT` the file to `url` within 5 minutes, with the same `Content-Type` header.
+3. Send `message.send` with `attachment: { key, name, contentType, size, width?, height? }`. Include `width` and `height` for photos, so other clients can reserve the space before the image loads.
+
+The server compares the stored object with the attachment before storing the message. If it is missing, has a different size or type, or the key isn't one of your uploads for this conversation, you get an `error` with your `clientMsgId` as `ref`, and a mismatching object is deleted.
+
+| Type | Shown | Max size |
+|---|---|---|
+| `image/jpeg`, `image/png`, `image/gif`, `image/webp` | inline | 10 MB |
+| anything else | as a file to download | 25 MB |
+
+To display or download an attachment, call `GET /api/conversations/:id/messages/:messageId/attachment`, which returns `{ url, expiresAt }`. The link is valid for an hour. Non-image files are served with `Content-Disposition: attachment`.
+
 ## Rules for clients
 
 - **Sort messages by `seq`**, never by `createdAt` or the device clock.
@@ -73,7 +89,7 @@ Every `meta` also has `names`: `{ userId: name }` for each person it mentions, c
 
 ## REST endpoints
 
-All require `Authorization: Bearer <token>`.
+All require `Authorization: Bearer <token>`, except `GET /api/push/public-key`.
 
 | method | path | purpose |
 |---|---|---|
@@ -86,5 +102,20 @@ All require `Authorization: Bearer <token>`.
 | `POST` | `/api/conversations/:id/members` `{ userIds }` | Add people to a group (admins only). They see messages from this point on, not older history |
 | `DELETE` | `/api/conversations/:id/members/:userId` | Remove someone (admins only), or leave when `:userId` is you. If the last admin leaves, the longest-standing member becomes admin. The group is deleted when nobody is left |
 | `GET` | `/api/conversations/:id/messages?before=&after=&limit=` | History. `before` pages backwards, `after` catches up. Always ascending by `seq`, and only messages from after you joined |
+| `GET` | `/api/conversations/:id/messages/:messageId/attachment` | A signed download link for a message's file, valid for 1 hour |
+| `POST` | `/api/uploads` `{ conversationId, name, contentType, size }` | A presigned upload URL, valid for 5 minutes. `503` if storage isn't configured |
+| `GET` | `/api/push/public-key` | The server's VAPID public key, for `pushManager.subscribe()`. `503` if push isn't configured |
+| `POST` | `/api/push/subscriptions` `{ endpoint, keys: { p256dh, auth } }` | Save this browser's push subscription (the output of `subscription.toJSON()`) |
+| `DELETE` | `/api/push/subscriptions` `{ endpoint }` | Stop push notifications to this browser. Call it on sign-out |
 
 Group management errors: `403` if you are a member but not an admin, `404` if you are not a member or the conversation does not exist, `400` for direct chats or invalid input.
+
+## Push notifications
+
+A user gets a push when a message arrives in one of their conversations while they have no open connection on any server instance. The payload, which the service worker receives decrypted, is:
+
+```json
+{ "title": "Alice", "body": "are you there?", "conversationId": "uuid", "tag": "uuid", "seq": 12 }
+```
+
+In groups, `title` is the group's name and `body` starts with the sender's name. `tag` is the conversation id, so a newer notification for the same chat replaces the older one.

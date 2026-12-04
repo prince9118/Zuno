@@ -9,6 +9,9 @@ A real-time messenger with direct and group chats. Messages arrive instantly, sh
 - Online status and "last seen"
 - Groups with admins: create, rename, add and remove members, leave
 - New group members see messages from when they joined, not earlier history
+- Photos and files: upload progress, retry, inline photos, downloads
+- Push notifications when the app is closed, opening the right chat on click
+- Runs as several server instances behind a load balancer (Redis)
 - Typing indicators and unread badges
 - Writing while offline: messages wait in an outbox and send on reconnect
 - Automatic catch-up on missed messages after reconnecting
@@ -25,6 +28,9 @@ A real-time messenger with direct and group chats. Messages arrive instantly, sh
 - **Dead connections:** the server and client both send heartbeats, so a connection that dies silently (a sleeping laptop, Wi-Fi with no internet) is noticed within seconds.
 - **Group changes are messages:** "Alice added Bob" is written in the same transaction as the change and takes its place in the message order, so every member sees changes at the same point, including after being offline.
 - **Presence:** online means at least one open connection. Going offline is announced only after a 5-second grace period, so refreshing the page doesn't flash "last seen just now".
+- **Several instances:** every event goes through Redis Pub/Sub, and each instance delivers it to the sockets it holds. Connections are counted in Redis, so presence is right whichever instance someone is connected to.
+- **Files:** the browser uploads straight to S3-compatible storage with a presigned URL; file bytes never pass through the server. Before a message refers to a file, the server checks the stored object's real size and type.
+- **Push:** people with no open connection get a Web Push notification, encrypted for their browser.
 
 The full design, with diagrams, is in **[docs/architecture.md](docs/architecture.md)**. The WebSocket and REST reference is in [docs/realtime-protocol.md](docs/realtime-protocol.md).
 
@@ -32,15 +38,18 @@ The full design, with diagrams, is in **[docs/architecture.md](docs/architecture
 
 | Part | Tech |
 |---|---|
-| Server | Bun, Express 5, `ws` WebSockets, Prisma 7, PostgreSQL 16, zod, JWT (`jose`) |
-| Client | React 19, Vite, TypeScript, Zustand |
+| Server | Bun, Express 5, `ws` WebSockets, Prisma 7, PostgreSQL 16, Redis 7, zod, JWT (`jose`), `web-push` |
+| Storage | Any S3-compatible service (SeaweedFS locally) |
+| Client | React 19, Vite, TypeScript, Zustand, a service worker for notifications |
+| Tests | `bun test` (server and client), Playwright with real Chrome (browser) |
 | Local infrastructure | Docker Compose |
 
 ## Project structure
 
 ```
 server/   REST API + WebSocket server, Prisma schema and migrations, end-to-end tests
-client/   React web app
+client/   React web app and service worker
+e2e/      Playwright browser tests
 docs/     architecture and protocol documentation
 ```
 
@@ -49,10 +58,11 @@ docs/     architecture and protocol documentation
 Requirements: [Bun](https://bun.sh) and Docker.
 
 ```bash
-# 1. Database and server setup
+# 1. Infrastructure and server setup
 cd server
 cp .env.example .env          # then set JWT_SECRET to a long random string
-docker compose up -d db       # Postgres on localhost:5433
+bunx web-push generate-vapid-keys   # optional: paste the keys into .env to enable notifications
+docker compose up -d db redis s3 s3-init   # Postgres :5433, Redis :6380, S3 :9000
 bun install
 bunx prisma migrate dev       # creates tables and generates the Prisma client
 
@@ -67,7 +77,11 @@ bun run dev
 
 Open http://localhost:5173 in two different browsers (or a normal and a private window), register two accounts, and start a chat or a group with the **+** button.
 
-Ports 5433 (database) and 4000 (API) can be changed with `DB_PORT` and `API_PORT` for Docker Compose, and `PORT` in `server/.env`.
+Ports 5433 (database), 6380 (Redis), 9000 (S3) and 4000 (API) can be changed with `DB_PORT`, `REDIS_PORT`, `S3_PORT` and `API_PORT` for Docker Compose, and `PORT` in `server/.env`.
+
+Each feature switches off cleanly when its service isn't configured: without `REDIS_URL` the server runs as a single instance, without the `S3_*` settings uploads answer 503, and without VAPID keys the notifications menu says they aren't set up.
+
+To try several instances, start a second server with `PORT=4001 bun run dev`; both share Redis, so users connected to different instances still chat live. `docker compose up -d` starts everything, including the server in a container.
 
 ## Scripts
 
@@ -80,11 +94,14 @@ Ports 5433 (database) and 4000 (API) can be changed with `DB_PORT` and `API_PORT
 | `client/` | `bun run dev` | Start the web app |
 | `client/` | `bun test` | Unit tests |
 | `client/` | `bun run build` | Type-check and build for production |
+| `e2e/` | `bun install`, then `npx playwright test` | Browser tests in Chrome (starts its own server on :4100 and client on :5174) |
+| `e2e/` | `E2E_PUSH=1 npx playwright test push` | Also test push through Chrome's real push service (needs internet and VAPID keys) |
 
 ## Tests
 
-- **Server** (27 tests): end-to-end tests against a real HTTP server, real WebSocket clients and Postgres. They cover delivery, retry deduplication, ordering, receipts, access control, pagination, group management and presence.
-- **Client** (17 tests): unit tests for message merging, gap detection, ticks, unread counts, system message text and merging server snapshots.
+- **Server** (49 tests): end-to-end tests against a real HTTP server, real WebSocket clients, Postgres, Redis and S3. They cover delivery, retry deduplication, ordering, receipts, access control, pagination, groups, presence, two instances talking through Redis, upload tampering, and push notifications.
+- **Client** (18 tests): unit tests for message merging, gap detection, ticks, unread counts, system message and attachment text, and merging server snapshots.
+- **Browser** (4 tests): Playwright drives two or three real Chrome sessions through chatting, going offline and back, groups, presence, photos and files, and push notifications.
 
 ## Roadmap
 
@@ -92,7 +109,8 @@ Ports 5433 (database) and 4000 (API) can be changed with `DB_PORT` and `API_PORT
 - [x] One-to-one real-time chat with ticks, typing and offline support
 - [x] Presence and "last seen"
 - [x] Group chats
-- [ ] Images and files
-- [ ] Push notifications
-- [ ] Running several server instances (Redis Pub/Sub)
-- [ ] End-to-end encryption
+- [x] Running several server instances (Redis Pub/Sub)
+- [x] Photos and files
+- [x] Push notifications
+- [x] Browser tests in the repo
+- [ ] End-to-end encryption (Signal protocol)
