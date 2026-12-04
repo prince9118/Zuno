@@ -9,4 +9,6 @@ COPY . .
 RUN bunx prisma generate
 
 EXPOSE 3000
-CMD ["bun", "run", "src/index.ts"]
+# Apply any pending migrations, then start. migrate deploy only runs
+# migrations that are not applied yet, so restarts are safe.
+CMD ["sh", "-c", "bunx prisma migrate deploy && bun run src/index.ts"]

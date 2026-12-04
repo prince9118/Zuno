@@ -81,7 +81,7 @@ Ports 5433 (database), 6380 (Redis), 9000 (S3) and 4000 (API) can be changed wit
 
 Each feature switches off cleanly when its service isn't configured: without `REDIS_URL` the server runs as a single instance, without the `S3_*` settings uploads answer 503, and without VAPID keys the notifications menu says they aren't set up.
 
-To try several instances, start a second server with `PORT=4001 bun run dev`; both share Redis, so users connected to different instances still chat live. `docker compose up -d` starts everything, including the server in a container.
+To try several instances, start a second server with `PORT=4001 bun run dev`; both share Redis, so users connected to different instances still chat live. `docker compose up -d` starts everything, including the server in a container. The container runs the code it was built from, so after pulling or changing server code, rebuild it with `docker compose up -d --build server` (it applies new migrations on start). A client newer than the server shows symptoms such as everyone appearing offline.
 
 ## Scripts
 
