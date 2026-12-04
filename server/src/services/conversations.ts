@@ -1,7 +1,6 @@
 import { Prisma } from "../../generated/prisma/client";
 import { prisma } from "../db";
 import { badRequest, notFound } from "../errors";
-import { isOnline } from "../realtime/presence";
 
 const userSelect = { id: true, email: true, name: true, lastSeenAt: true } as const;
 
@@ -85,7 +84,6 @@ function toSummary(m: MembershipWithConversation) {
     lastMessage: c.messages[0] ?? null,
     members: c.members.map((mm) => ({
       ...mm.user,
-      online: isOnline(mm.user.id),
       role: mm.role,
       lastDeliveredSeq: mm.lastDeliveredSeq,
       lastReadSeq: mm.lastReadSeq,

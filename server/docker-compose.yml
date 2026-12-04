@@ -16,18 +16,71 @@ services:
       timeout: 5s
       retries: 5
 
+  # Pub/Sub between server instances, and presence shared by all of them.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # S3-compatible object storage for images and files (SeaweedFS). Any S3
+  # service works: the server only uses the S3 API.
+  s3:
+    image: chrislusf/seaweedfs:latest
+    restart: unless-stopped
+    command: server -ip.bind=0.0.0.0 -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -master.volumeSizeLimitMB=1024
+    ports:
+      - "${S3_PORT:-9000}:8333"
+    volumes:
+      - s3data:/data
+      - ./infra/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:9333/cluster/status || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Creates the bucket once storage is up, then exits.
+  s3-init:
+    image: chrislusf/seaweedfs:latest
+    depends_on:
+      s3:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c", "echo 's3.bucket.create -name zuno-media' | weed shell -master=s3:9333 || true"]
+
   server:
     build: .
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: postgresql://zuno:zuno@db:5432/zuno?schema=public
       PORT: 3000
       JWT_SECRET: ${JWT_SECRET:-change-me-to-a-long-random-string}
+      REDIS_URL: redis://redis:6379
+      # The server talks to storage inside the Docker network, but signs URLs for
+      # the address browsers use.
+      S3_ENDPOINT: http://s3:8333
+      S3_PUBLIC_ENDPOINT: http://localhost:${S3_PORT:-9000}
+      S3_BUCKET: zuno-media
+      S3_ACCESS_KEY_ID: zuno
+      S3_SECRET_ACCESS_KEY: zuno-s3-secret
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@zuno.local}
     ports:
       - "${API_PORT:-4000}:3000"
 
 volumes:
   pgdata:
+  s3data:

@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "zuno",
+      "credentials": [{ "accessKey": "zuno", "secretKey": "zuno-s3-secret" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { app } from "../src/app";
+import { createApp } from "../src/app";
+import { createHub } from "../src/realtime/hub";
 import { attachRealtime } from "../src/realtime/server";
 
 // Shared setup for end-to-end tests: a real HTTP server on a random port, real
@@ -8,18 +9,26 @@ import { attachRealtime } from "../src/realtime/server";
 
 export type TestUser = { id: string; token: string; name: string };
 
-export async function startServer(options: { offlineGraceMs?: number } = {}) {
-  const server = createServer(app);
-  attachRealtime(server, options);
+/**
+ * Starts a complete server instance with its own Hub. Pass redisUrl to start
+ * several instances that share Redis, like a real multi-instance deployment.
+ */
+export async function startServer(options: { offlineGraceMs?: number; redisUrl?: string } = {}) {
+  const hub = await createHub(options);
+  const server = createServer(createApp(hub));
+  attachRealtime(server, hub);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const host = `localhost:${(server.address() as AddressInfo).port}`;
 
   const t = {
     wsUrl: `ws://${host}/ws`,
 
+    hub,
+
     async stop() {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
+      await hub.close();
     },
 
     async register(name: string): Promise<TestUser> {

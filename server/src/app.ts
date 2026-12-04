@@ -1,20 +1,26 @@
 import express, { type ErrorRequestHandler } from "express";
 import { ZodError } from "zod";
 import { HttpError } from "./errors";
+import type { Hub } from "./realtime/hub";
 import authRoutes from "./routes/auth";
 import conversationRoutes from "./routes/conversations";
 import userRoutes from "./routes/users";
 
-export const app = express();
-app.use(express.json({ limit: "100kb" }));
+export function createApp(hub: Hub) {
+  const app = express();
+  app.locals.hub = hub;
+  app.use(express.json({ limit: "100kb" }));
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok" });
-});
+  app.get("/health", (_req, res) => {
+    res.json({ status: "ok" });
+  });
 
-app.use("/api/auth", authRoutes);
-app.use("/api/users", userRoutes);
-app.use("/api/conversations", conversationRoutes);
+  app.use("/api/auth", authRoutes);
+  app.use("/api/users", userRoutes);
+  app.use("/api/conversations", conversationRoutes);
+  app.use(errorHandler);
+  return app;
+}
 
 // Express 5 forwards errors thrown in async handlers to here.
 const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
@@ -27,4 +33,3 @@ const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   console.error(err);
   res.status(500).json({ error: "Internal server error" });
 };
-app.use(errorHandler);

@@ -4,8 +4,7 @@ import { verifyToken } from "../auth";
 import { HttpError } from "../errors";
 import { getMemberIds } from "../services/conversations";
 import { markReceipt, sendMessage } from "../services/messages";
-import { addConnection, removeConnection, send, sendToUsers } from "./connections";
-import { configurePresence, userConnected, userDisconnected } from "./presence";
+import type { Hub } from "./hub";
 import { clientEvent, type ClientEvent } from "./protocol";
 
 const AUTH_TIMEOUT_MS = 5_000;
@@ -17,6 +16,7 @@ const RATE_CAPACITY = 20;
 const RATE_PER_SEC = 10;
 
 type Conn = {
+  id: string;
   ws: WebSocket;
   userId: string | null;
   alive: boolean;
@@ -27,13 +27,14 @@ type Conn = {
   queue: Promise<void>;
 };
 
-export function attachRealtime(server: Server, options: { offlineGraceMs?: number } = {}) {
-  configurePresence(options);
+export function attachRealtime(server: Server, hub: Hub) {
   const wss = new WebSocketServer({ server, path: "/ws", maxPayload: MAX_FRAME_BYTES });
   const conns = new Set<Conn>();
 
   // Heartbeat: a socket can die without a close frame (phone loses signal,
   // laptop sleeps). Ping everyone; whoever didn't answer the last ping is gone.
+  // Live connections also refresh their presence entry, so connections of a
+  // crashed instance expire instead of staying "online" forever.
   const heartbeat = setInterval(() => {
     for (const c of conns) {
       if (!c.alive) {
@@ -42,12 +43,14 @@ export function attachRealtime(server: Server, options: { offlineGraceMs?: numbe
       }
       c.alive = false;
       c.ws.ping();
+      if (c.userId) hub.presence.refresh(c.userId, c.id).catch(() => {});
     }
   }, HEARTBEAT_MS);
   wss.on("close", () => clearInterval(heartbeat));
 
   wss.on("connection", (ws) => {
     const conn: Conn = {
+      id: crypto.randomUUID(),
       ws,
       userId: null,
       alive: true,
@@ -64,27 +67,30 @@ export function attachRealtime(server: Server, options: { offlineGraceMs?: numbe
     ws.on("pong", () => (conn.alive = true));
 
     ws.on("message", (raw) => {
-      conn.queue = conn.queue.then(() => handleFrame(conn, raw.toString()));
+      conn.queue = conn.queue.then(() => handleFrame(hub, conn, raw.toString()));
     });
 
     ws.on("close", () => {
       clearTimeout(authTimer);
       conns.delete(conn);
-      if (conn.userId) userDisconnected(conn.userId, removeConnection(conn.userId, ws));
+      if (conn.userId) {
+        hub.removeSocket(conn.userId, conn.id);
+        hub.presence.disconnected(conn.userId, conn.id).catch((err) => console.error(err));
+      }
     });
   });
 
   return wss;
 }
 
-async function handleFrame(conn: Conn, raw: string) {
+async function handleFrame(hub: Hub, conn: Conn, raw: string) {
   const { ws } = conn;
 
   let event: ClientEvent;
   try {
     event = clientEvent.parse(JSON.parse(raw));
   } catch {
-    return send(ws, { type: "error", code: "bad_event", message: "Invalid event" });
+    return hub.send(ws, { type: "error", code: "bad_event", message: "Invalid event" });
   }
 
   if (!conn.userId) {
@@ -94,46 +100,49 @@ async function handleFrame(conn: Conn, raw: string) {
     } catch {
       return ws.close(4001, "Invalid token");
     }
-    const first = addConnection(conn.userId, ws);
-    send(ws, { type: "auth.ok", userId: conn.userId });
-    return userConnected(conn.userId, first);
+    hub.addSocket(conn.userId, conn.id, ws);
+    hub.send(ws, { type: "auth.ok", userId: conn.userId });
+    return hub.presence.connected(conn.userId, conn.id);
   }
 
   // Answered before rate limiting: a busy client must still be able to tell
   // that its connection is alive.
-  if (event.type === "ping") return send(ws, { type: "pong" });
+  if (event.type === "ping") return hub.send(ws, { type: "pong" });
 
   if (!takeToken(conn)) {
-    return send(ws, { type: "error", code: "rate_limited", message: "Slow down", ref: refOf(event) });
+    return hub.send(ws, { type: "error", code: "rate_limited", message: "Slow down", ref: refOf(event) });
   }
 
   try {
-    await handleEvent(conn.userId, ws, event);
+    await handleEvent(hub, conn, event);
   } catch (err) {
     if (err instanceof HttpError) {
-      return send(ws, { type: "error", code: err.code, message: err.message, ref: refOf(event) });
+      return hub.send(ws, { type: "error", code: err.code, message: err.message, ref: refOf(event) });
     }
     console.error(err);
-    send(ws, { type: "error", code: "internal", message: "Something went wrong", ref: refOf(event) });
+    hub.send(ws, { type: "error", code: "internal", message: "Something went wrong", ref: refOf(event) });
   }
 }
 
-async function handleEvent(userId: string, ws: WebSocket, event: ClientEvent) {
+async function handleEvent(hub: Hub, conn: Conn, event: ClientEvent) {
+  const userId = conn.userId!;
+  const { ws } = conn;
+
   switch (event.type) {
     case "auth":
-      return send(ws, { type: "error", code: "already_authenticated", message: "Already authenticated" });
+      return hub.send(ws, { type: "error", code: "already_authenticated", message: "Already authenticated" });
 
     case "ping":
       return; // answered in handleFrame
 
     case "message.send": {
       const { message, duplicate } = await sendMessage(userId, event);
-      send(ws, { type: "message.ack", clientMsgId: event.clientMsgId, message });
+      hub.send(ws, { type: "message.ack", clientMsgId: event.clientMsgId, message });
       // A retry was already delivered the first time; don't deliver it again.
       if (!duplicate) {
         const members = await getMemberIds(event.conversationId);
         // Everyone in the chat, including the sender's other tabs and devices.
-        sendToUsers(members, { type: "message.new", message }, ws);
+        hub.sendToUsers(members, { type: "message.new", message }, conn.id);
       }
       return;
     }
@@ -144,7 +153,7 @@ async function handleEvent(userId: string, ws: WebSocket, event: ClientEvent) {
       const seq = await markReceipt(userId, event.conversationId, event.seq, kind);
       if (seq === null) return;
       const members = await getMemberIds(event.conversationId);
-      sendToUsers(members, { type: "receipt", kind, conversationId: event.conversationId, userId, seq }, ws);
+      hub.sendToUsers(members, { type: "receipt", kind, conversationId: event.conversationId, userId, seq }, conn.id);
       return;
     }
 
@@ -152,7 +161,7 @@ async function handleEvent(userId: string, ws: WebSocket, event: ClientEvent) {
       // Typing is never stored. Check membership, then pass it on.
       const members = await getMemberIds(event.conversationId);
       if (!members.includes(userId)) throw new HttpError(404, "Conversation not found", "not_found");
-      sendToUsers(
+      hub.sendToUsers(
         members.filter((id) => id !== userId),
         { type: "typing", conversationId: event.conversationId, userId },
       );

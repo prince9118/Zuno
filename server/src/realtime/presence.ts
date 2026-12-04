@@ -1,65 +1,86 @@
 import { prisma } from "../db";
-import { isConnected, sendToUsers } from "./connections";
+import type { Hub, PresenceStore } from "./hub";
 
 /**
- * Online / "last seen" tracking.
+ * Online / "last seen".
  *
- * A user is online while they have at least one open socket. Going offline is
- * announced only after a grace period: refreshing the page closes the socket
- * and opens a new one a second later, and without the grace period every
- * refresh would flash "last seen just now" to everyone.
+ * A user is online while they have at least one connection on any instance.
+ * Going offline is announced only after a grace period: refreshing the page
+ * closes the socket and opens a new one a second later, and without the grace
+ * period every refresh would flash "last seen just now" to everyone.
  *
- * State comes from the in-memory connection registry, which is exact for a
- * single server process. With several processes, no single one knows who is
- * online; that is when this moves to Redis (keys with a TTL refreshed by the
- * heartbeat), together with Pub/Sub for delivery.
+ * Connection counts live in the PresenceStore (memory, or Redis when running
+ * several instances). Grace timers live on the instance where the user's last
+ * connection closed. If the user reconnects to a different instance during the
+ * grace period, that instance announces them online again (harmless: they were
+ * never shown offline), and the timer finds them connected and does nothing.
  *
  * Only people who share a conversation with a user are told about their
  * presence.
  */
+export class Presence {
+  private pending = new Map<string, ReturnType<typeof setTimeout>>();
 
-let graceMs = 5_000;
-const pendingOffline = new Map<string, ReturnType<typeof setTimeout>>();
+  constructor(
+    private hub: Hub,
+    private store: PresenceStore,
+    private graceMs: number,
+  ) {}
 
-export function configurePresence(options: { offlineGraceMs?: number }) {
-  if (options.offlineGraceMs !== undefined) graceMs = options.offlineGraceMs;
-}
-
-export function isOnline(userId: string) {
-  // During the grace period the user still counts as online.
-  return isConnected(userId) || pendingOffline.has(userId);
-}
-
-/** Call after a socket authenticates. `first` = the user had no other socket. */
-export async function userConnected(userId: string, first: boolean) {
-  const pending = pendingOffline.get(userId);
-  if (pending) {
-    // Back within the grace period: to everyone else they never left.
-    clearTimeout(pending);
-    pendingOffline.delete(userId);
-    return;
+  /** Call after a socket authenticates. */
+  async connected(userId: string, connId: string) {
+    const count = await this.store.add(userId, connId);
+    const pending = this.pending.get(userId);
+    if (pending) {
+      // Back within the grace period: to everyone else they never left.
+      clearTimeout(pending);
+      this.pending.delete(userId);
+      return;
+    }
+    if (count === 1) await this.announce(userId, { online: true, lastSeenAt: null });
   }
-  if (first) await announce(userId, { online: true, lastSeenAt: null });
-}
 
-/** Call after a socket closes. `last` = the user has no sockets left. */
-export function userDisconnected(userId: string, last: boolean) {
-  if (!last) return;
-  const timer = setTimeout(async () => {
-    pendingOffline.delete(userId);
-    if (isConnected(userId)) return;
-    const { lastSeenAt } = await prisma.user.update({
-      where: { id: userId },
-      data: { lastSeenAt: new Date() },
-      select: { lastSeenAt: true },
-    });
-    await announce(userId, { online: false, lastSeenAt });
-  }, graceMs);
-  pendingOffline.set(userId, timer);
-}
+  /** Call after a socket closes. */
+  async disconnected(userId: string, connId: string) {
+    const count = await this.store.remove(userId, connId);
+    if (count > 0) return;
+    clearTimeout(this.pending.get(userId));
+    const timer = setTimeout(async () => {
+      this.pending.delete(userId);
+      try {
+        if ((await this.store.count(userId)) > 0) return;
+        const { lastSeenAt } = await prisma.user.update({
+          where: { id: userId },
+          data: { lastSeenAt: new Date() },
+          select: { lastSeenAt: true },
+        });
+        await this.announce(userId, { online: false, lastSeenAt });
+      } catch (err) {
+        console.error("presence: going offline failed", err);
+      }
+    }, this.graceMs);
+    this.pending.set(userId, timer);
+  }
 
-async function announce(userId: string, state: { online: boolean; lastSeenAt: Date | null }) {
-  sendToUsers(await contactsOf(userId), { type: "presence", userId, ...state });
+  refresh(userId: string, connId: string) {
+    return this.store.refresh(userId, connId);
+  }
+
+  /** Who of these users is online. Users in their grace period count as online. */
+  async onlineSet(userIds: string[]) {
+    const online = await this.store.online(userIds);
+    for (const id of userIds) if (this.pending.has(id)) online.add(id);
+    return online;
+  }
+
+  stop() {
+    for (const timer of this.pending.values()) clearTimeout(timer);
+    this.pending.clear();
+  }
+
+  private async announce(userId: string, state: { online: boolean; lastSeenAt: Date | null }) {
+    this.hub.sendToUsers(await contactsOf(userId), { type: "presence", userId, ...state });
+  }
 }
 
 /** Everyone who shares at least one conversation with this user. */
