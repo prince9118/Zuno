@@ -1,0 +1,350 @@
+# Zuno architecture
+
+This document explains how Zuno is built and why: the parts of the system, how a message travels, and what guarantees the design gives. For the exact WebSocket messages, see [realtime-protocol.md](realtime-protocol.md).
+
+## Contents
+
+1. [Goals](#1-goals)
+2. [System overview](#2-system-overview)
+3. [Repository layout](#3-repository-layout)
+4. [Data model](#4-data-model)
+5. [Life of a message](#5-life-of-a-message)
+6. [Delivery guarantees](#6-delivery-guarantees)
+7. [Client sync: offline, reconnects and gaps](#7-client-sync-offline-reconnects-and-gaps)
+8. [Security](#8-security)
+9. [Limits](#9-limits)
+10. [Testing](#10-testing)
+11. [Design decisions](#11-design-decisions)
+12. [Known limitations and roadmap](#12-known-limitations-and-roadmap)
+
+---
+
+## 1. Goals
+
+A messenger has to get three things right, and every part of the design serves one of them:
+
+1. **Real-time delivery.** The server pushes messages to online users the moment they are sent, over a connection that stays open.
+2. **Store and forward.** A message sent to someone who is offline is kept and handed over when they come back. Nothing is lost when a connection drops, in either direction.
+3. **Agreed state.** Sender and recipient agree on the order of messages and on whether each one was delivered and read (the ✓, ✓✓ and blue ticks).
+
+## 2. System overview
+
+```mermaid
+flowchart LR
+    subgraph Browser
+        UI[React UI] --> Store[Zustand store]
+        Store --> Socket[ChatSocket]
+        Store --> Api[API client]
+    end
+
+    subgraph Server["Server (Bun)"]
+        Express[Express REST API]
+        WS[WebSocket server /ws]
+        Services[Services: conversations, messages]
+        Registry[(Connection registry, in memory)]
+        Express --> Services
+        WS --> Services
+        WS --- Registry
+    end
+
+    DB[(PostgreSQL)]
+
+    Api -- "HTTPS: /api/*" --> Express
+    Socket -- "WebSocket: /ws" --> WS
+    Services -- Prisma --> DB
+```
+
+The system uses two channels, each for what it is good at:
+
+| Channel | Used for | Why |
+|---|---|---|
+| **REST** (`/api/*`) | Sign-in, the chat list, opening a chat, message history, catch-up after reconnecting | Request/response data that can be cached, paginated and retried safely |
+| **WebSocket** (`/ws`) | Sending messages, live delivery, receipts, typing, heartbeats | The server needs to push to the client without being asked |
+
+In development, Vite serves the client on port 5173 and forwards `/api` and `/ws` to the server on port 4000. The browser therefore talks to a single origin, so no CORS setup is needed, and the client uses the same relative URLs in development and production.
+
+### Server layers
+
+```
+routes/ and realtime/server.ts   transport: parse and validate input, shape output
+        │
+services/                        business rules: membership checks, sequencing, receipts
+        │
+Prisma → PostgreSQL              storage
+```
+
+REST routes and WebSocket handlers both call the same service functions. A rule such as "only members can send to a conversation" is written once and enforced on both channels.
+
+## 3. Repository layout
+
+```
+server/
+  prisma/schema.prisma           data model
+  prisma/migrations/             SQL migrations
+  src/index.ts                   starts HTTP + WebSocket on one port
+  src/app.ts                     Express app, routes, error handler
+  src/auth.ts                    JWT sign and verify
+  src/routes/                    auth, users, conversations (REST)
+  src/services/                  conversations.ts, messages.ts (business rules)
+  src/realtime/protocol.ts       zod schemas for every WebSocket event
+  src/realtime/server.ts         auth, heartbeat, rate limiting, event handlers
+  src/realtime/connections.ts    which sockets belong to which user
+  tests/chat.test.ts             end-to-end tests
+
+client/
+  src/lib/api.ts                 REST client
+  src/lib/socket.ts              WebSocket: reconnect, backoff, heartbeat
+  src/lib/store.ts               app state, event handling, outbox, catch-up
+  src/lib/messages.ts            pure logic: merging, gaps, ticks, unread counts
+  src/components/                AuthScreen, Sidebar, ChatWindow, ...
+
+docs/
+  architecture.md                this document
+  realtime-protocol.md           WebSocket and REST reference
+```
+
+## 4. Data model
+
+```mermaid
+erDiagram
+    User ||--o{ ConversationMember : "belongs to"
+    Conversation ||--o{ ConversationMember : has
+    Conversation ||--o{ Message : contains
+    User ||--o{ Message : sends
+
+    User {
+        uuid id PK
+        string email UK
+        string name
+        string passwordHash
+    }
+    Conversation {
+        uuid id PK
+        enum type "DIRECT or GROUP"
+        string directKey UK "DIRECT only"
+        int lastSeq "last seq handed out"
+    }
+    ConversationMember {
+        uuid conversationId PK
+        uuid userId PK
+        enum role
+        int lastDeliveredSeq
+        int lastReadSeq
+    }
+    Message {
+        uuid id PK
+        uuid conversationId
+        uuid senderId
+        int seq "unique per conversation"
+        string clientMsgId "unique per sender"
+        string body
+    }
+```
+
+What each design choice is for:
+
+- **One model for DMs and groups.** A direct chat is a conversation with two members. Groups need no separate tables or code paths.
+- **`directKey`** holds both user ids, sorted and joined (`"<smaller>:<larger>"`). Its unique constraint guarantees at most one DM between two people, even if both open the chat at the same moment.
+- **`Message.seq`** is the message's position in its conversation, assigned by the server. `@@unique([conversationId, seq])` enforces it, and the same index serves history pagination.
+- **`Message.clientMsgId`** is generated by the client before sending. `@@unique([senderId, clientMsgId])` makes sending idempotent (see [6.2](#62-no-duplicates-idempotent-sends)).
+- **`lastDeliveredSeq` and `lastReadSeq`** are per-member markers that only move forward. Instead of storing a status on every message for every recipient, one pair of numbers per member describes all of them:
+  - message *n* is delivered to a member when `lastDeliveredSeq ≥ n`
+  - it is read when `lastReadSeq ≥ n`
+  - unread count = `Conversation.lastSeq − lastReadSeq`
+
+  Marking a whole chat as read is therefore one row update, however many messages it covers.
+
+## 5. Life of a message
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Alice (client)
+    participant S as Server
+    participant DB as PostgreSQL
+    participant B as Bob (client)
+
+    A->>A: Show bubble as pending 🕓<br/>(clientMsgId = new UUID)
+    A->>S: message.send {conversationId, clientMsgId, body}
+    S->>DB: Check Alice is a member
+    S->>DB: BEGIN; lastSeq += 1; INSERT message (seq); COMMIT
+    S-->>A: message.ack {message}  → ✓
+    S-->>B: message.new {message}
+    B->>S: message.delivered {seq}
+    S->>DB: Bob's lastDeliveredSeq = seq
+    S-->>A: receipt delivered  → ✓✓
+    Note over B: Bob opens the chat
+    B->>S: message.read {seq}
+    S->>DB: Bob's lastReadSeq = seq
+    S-->>A: receipt read  → blue ✓✓
+```
+
+1. The client shows the message straight away as pending (optimistic UI), keyed by its `clientMsgId`.
+2. The server checks membership, gives the message the next `seq` inside a transaction, and acks the sender. The pending bubble becomes a stored one: the client matches the ack to the bubble by `clientMsgId`.
+3. Every socket of every member receives `message.new`, including the sender's other tabs and devices (but not the socket that sent it).
+4. Each recipient device answers `message.delivered`, and sends `message.read` once the user has the chat open and the tab visible.
+5. Receipts move the member's marker forward, and the server passes them on to the other members, whose ticks update.
+
+## 6. Delivery guarantees
+
+### 6.1 Ordering
+
+**Clients sort by `seq` and never by timestamps.** Device clocks are wrong surprisingly often, and two messages can share a millisecond.
+
+`seq` comes from `Conversation.lastSeq`, incremented inside the transaction that inserts the message ([messages.ts](../server/src/services/messages.ts)). The `UPDATE … SET lastSeq = lastSeq + 1` locks the conversation row until the transaction commits, so concurrent senders queue up and each gets a distinct, gap-free number.
+
+A second ordering risk sits on the server itself: WebSocket frames are handled asynchronously. If two frames from one socket were handled at the same time, the second could commit first. Each connection therefore keeps a promise queue (`conn.queue`), so its frames are handled one at a time, in the order they arrived.
+
+### 6.2 No duplicates: idempotent sends
+
+Networks fail in an ambiguous way: if the connection drops after the client sent a message but before the ack arrived, the client cannot know whether the server stored it. The only safe move is to send it again. That is **at-least-once delivery**, and it needs deduplication to be safe:
+
+- The client creates `clientMsgId` **once**, when the user presses send, and reuses it on every retry.
+- The server looks up `(senderId, clientMsgId)` first. If the message is already stored, it returns the stored message, acks it again, and does **not** deliver it a second time.
+- If two copies of a retry race past that lookup at the same moment, the unique constraint lets only one insert through. The other gets Prisma error `P2002`, and the server answers with the stored message.
+
+At-least-once delivery plus deduplication gives the effect of exactly-once delivery, which networks cannot provide on their own.
+
+### 6.3 Concurrent chat creation
+
+When two people open a DM with each other at the same moment, both requests can find no existing chat and both try to insert one. Prisma's `upsert` does not prevent this, because it also reads first and inserts second. The `directKey` unique constraint stops the duplicate, and the losing request catches `P2002` and loads the chat that won ([conversations.ts](../server/src/services/conversations.ts)).
+
+The general pattern used in both places: **let the database's unique constraint decide the race, then recover from the conflict.** Application-level "check, then insert" is never enough on its own.
+
+### 6.4 Receipts only move forward
+
+Receipt updates are written as `UPDATE … WHERE lastReadSeq < :seq`. A late or repeated receipt can never move a marker backwards, and receipts may arrive in any order. The server also caps the value at `Conversation.lastSeq`, so a client cannot mark messages that do not exist yet. A read receipt also moves the delivered marker, because a message you have read must have been delivered.
+
+## 7. Client sync: offline, reconnects and gaps
+
+### 7.1 The socket ([socket.ts](../client/src/lib/socket.ts))
+
+```mermaid
+stateDiagram-v2
+    [*] --> Connecting: start()
+    Connecting --> Online: auth.ok
+    Connecting --> Offline: closed / failed
+    Online --> Offline: closed, no pong, or browser offline event
+    Offline --> Connecting: backoff timer, or browser online event
+    Offline --> [*]: close code 4001 (bad token) → sign out
+```
+
+- **Authentication** is the first frame (`{type: "auth", token}`), because browsers cannot set an `Authorization` header on a WebSocket, and a token in the URL would end up in server and proxy logs.
+- **Reconnects** use exponential backoff with jitter: 0.5 s, 1 s, 2 s and so on, up to 15 s, with each delay randomised. Without jitter, every client of a server that just restarted would reconnect at the same instant and could knock it over again (a "thundering herd").
+- **Dead connections are detected from both ends.**
+  - The server pings every 30 s and drops sockets that missed the previous ping.
+  - JavaScript cannot send WebSocket ping frames, so the client sends a `ping` event every 25 s. With no `pong` within 10 s, it declares the connection dead.
+
+  This catches "half-open" connections, where the socket looks open but nothing gets through: a laptop waking from sleep, or Wi-Fi with no internet. The client also drops the socket at once when the browser fires its `offline` event.
+
+### 7.2 What happens on every (re)connect
+
+`resync()` in [store.ts](../client/src/lib/store.ts) runs after each successful authentication:
+
+1. **Flush the outbox.** Every message still pending is sent again with its original `clientMsgId` (safe because of [6.2](#62-no-duplicates-idempotent-sends)).
+2. **Refresh the chat list**, to pick up new chats, unread counts and other members' receipt markers.
+3. **Catch up** on every chat whose history is loaded: `GET /messages?after=<seq>`, page by page.
+4. **Acknowledge delivery** (`message.delivered`) for anything newer than this device's delivered marker.
+5. **Mark the open chat as read**, if the tab is visible.
+
+### 7.3 Catch up from the last gap-free point
+
+Catch-up must start from the highest seq the client holds **with no gaps below it**, not from the highest seq it holds. The browser tests found this race:
+
+```
+While Alice is offline, Bob sends a message            → seq 3
+Alice reconnects and flushes her outbox first
+Her pending message is acked                           → seq 4
+Catch-up asks for "after 4"                            → seq 3 is skipped
+```
+
+`contiguousSeq()` in [messages.ts](../client/src/lib/messages.ts) walks the loaded messages from the oldest and stops at the first gap. The same check runs when a live `message.new` arrives: if there is a hole before it (a message lost on a socket that died unnoticed), the client fetches the hole immediately instead of waiting for the next reconnect. Only one catch-up runs per chat at a time.
+
+### 7.4 Client state
+
+| State | Held as | Notes |
+|---|---|---|
+| Messages | per conversation, sorted by `seq`, pending ones last | `mergeMessages()` deduplicates by id and replaces a pending bubble when its ack arrives |
+| Ticks | **derived** from other members' markers | In groups, a message turns blue only when every other member has read it (lowest marker) |
+| Unread count | **derived**: `lastSeq − my lastReadSeq` | Never stored. A stored counter incremented per message drifted when one message was counted twice; two numbers that only move forward cannot drift |
+| Typing | per conversation → user → expiry time | Never stored on the server. Sent at most every 2.5 s, shown for 3 s, cleared when that user's message arrives |
+
+The pure functions in `messages.ts` hold the logic that is easy to get wrong, so they can be unit-tested without React or a network.
+
+## 8. Security
+
+| Concern | How it is handled |
+|---|---|
+| Passwords | Hashed with `Bun.password` (argon2id). Login gives the same error for an unknown email and a wrong password, so it does not reveal which accounts exist |
+| Sessions | JWT signed with HS256, expiring after 7 days, sent as `Authorization: Bearer`. The secret comes from `JWT_SECRET` |
+| Authorization | `assertMember()` runs on **every** route and WebSocket event that touches a conversation. Non-members get "not found" rather than "forbidden", so ids cannot be probed for existence |
+| Input validation | zod validates every REST body and query, and every WebSocket frame, before it reaches the services |
+| Abuse | WebSocket token bucket (10 events/s, burst 20), 16 KB frame limit, 100 KB JSON body limit, 4000-character messages, 5 s to authenticate |
+| Token storage (client) | `localStorage`, so a refresh keeps you signed in. Trade-off: any script on the page can read it, so an XSS bug would leak it. An httpOnly cookie avoids that but needs CSRF protection. React's escaping of rendered text is the main XSS defence today |
+
+## 9. Limits
+
+| Limit | Value | Where |
+|---|---|---|
+| Message length | 4000 characters | `realtime/protocol.ts` |
+| WebSocket frame | 16 KB | `realtime/server.ts` |
+| WebSocket events | 10/s per connection, bursts of 20 | `realtime/server.ts` |
+| Time to authenticate a socket | 5 s | `realtime/server.ts` |
+| Server heartbeat | every 30 s | `realtime/server.ts` |
+| Client heartbeat | ping every 25 s, dead after 10 s without pong | `lib/socket.ts` |
+| Reconnect backoff | 0.5 s doubling to 15 s, with jitter | `lib/socket.ts` |
+| History page | 50 messages (catch-up pages of 100) | `lib/store.ts` |
+| Password | 8–128 characters | `routes/auth.ts` |
+| Token lifetime | 7 days | `auth.ts` |
+
+## 10. Testing
+
+| Layer | What runs | Covers |
+|---|---|---|
+| Server end-to-end (`server/tests`) | A real HTTP server, real WebSocket clients and the docker-compose Postgres | Send/ack/deliver, retry deduplication, ordering of rapid sends, receipts and unread counts, outsiders blocked on REST and WebSocket, pagination, ping/pong, concurrent DM creation |
+| Client unit (`client/src/lib/*.test.ts`) | Pure functions | Merging and deduplication, ack replacing pending, gap detection, ticks in DMs and groups, unread counts |
+| Browser (manual script, not in the repo yet) | Two Chrome sessions driven by Playwright | Typing, all three ticks, offline sending, outbox flush, catch-up, no duplicate bubbles, session kept across refresh, phone layout |
+
+Every concurrency bug described in this document was found by one of these tests, not by reading code. That is the main argument for testing against a real database and real sockets instead of mocks.
+
+## 11. Design decisions
+
+| Decision | Alternatives | Why this one |
+|---|---|---|
+| Raw WebSockets (`ws`) | Socket.IO, SSE, long polling | Two-way, low overhead, and keeps reconnects, acks and heartbeats visible in our own code instead of hidden in a library |
+| Server-assigned per-conversation `seq` | Client timestamps, global id order | Total order per chat that is easy to paginate and to check for gaps |
+| Client-generated `clientMsgId` | Server-side dedupe on content and time | The only reliable way to tell a retry from a new message with the same text |
+| Per-member read and delivered markers | A status row per message per recipient | O(1) writes to mark a whole chat read; ticks and unread counts follow from two integers |
+| Messages stored once per conversation (fan-out on read) | A copy in each member's inbox (fan-out on write) | Simpler and cheaper for small chats and groups; fan-out on write pays off mainly for very large audiences |
+| REST for history, WebSocket for live events | Everything over WebSocket | History is paginated request/response data; REST gives caching, status codes and simple retries |
+| Derived unread counts and ticks | Stored counters | Cannot drift out of sync |
+| Zustand plus pure helper functions | Redux, TanStack Query, React context | Small, with the real-time logic visible in one place; the helpers are unit-testable |
+
+## 12. Known limitations and roadmap
+
+**Single server process.** The connection registry ([connections.ts](../server/src/realtime/connections.ts)) is an in-memory map, so all users must be connected to the same process. To run several instances behind a load balancer, each instance would publish events through **Redis Pub/Sub** (or Streams) and deliver only to its own sockets.
+
+```mermaid
+flowchart LR
+    A[Alice] --> S1[Server 1]
+    B[Bob] --> S2[Server 2]
+    S1 -- publish user:bob --> R[(Redis)]
+    R -- subscribed --> S2
+    S2 --> B
+```
+
+Other known gaps:
+
+- The outbox lives in memory: pending messages are lost if the tab is closed while offline. Persisting it in IndexedDB would fix this.
+- Delivery is acknowledged for a chat's latest seq when the chat list is refreshed, even if that chat's messages have not been downloaded yet.
+- There is no token refresh or revocation: tokens are valid for 7 days, and signing out only forgets the token on that device.
+- Client and server types are kept in step by hand.
+
+Planned next, in order:
+
+1. **Presence and "last seen"** with Redis keys that expire, refreshed by the heartbeat
+2. **Group chats:** creation, admins, adding and removing members (the data model already supports them)
+3. **Media:** presigned uploads to object storage (MinIO locally, S3 or R2 in production), so files never pass through the WebSocket
+4. **Push notifications** (Web Push) for users with no open connection
+5. **Horizontal scaling** with Redis Pub/Sub, as above
+6. **End-to-end encryption** using the Signal protocol through `libsignal`, never hand-written crypto
