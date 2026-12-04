@@ -103,14 +103,4 @@ To try several instances, start a second server with `PORT=4001 bun run dev`; bo
 - **Client** (18 tests): unit tests for message merging, gap detection, ticks, unread counts, system message and attachment text, and merging server snapshots.
 - **Browser** (4 tests): Playwright drives two or three real Chrome sessions through chatting, going offline and back, groups, presence, photos and files, and push notifications.
 
-## Roadmap
 
-- [x] Accounts and sign-in
-- [x] One-to-one real-time chat with ticks, typing and offline support
-- [x] Presence and "last seen"
-- [x] Group chats
-- [x] Running several server instances (Redis Pub/Sub)
-- [x] Photos and files
-- [x] Push notifications
-- [x] Browser tests in the repo
-- [ ] End-to-end encryption (Signal protocol)
