@@ -11,11 +11,13 @@ This document explains how Zuno is built and why: the parts of the system, how a
 5. [Life of a message](#5-life-of-a-message)
 6. [Delivery guarantees](#6-delivery-guarantees)
 7. [Client sync: offline, reconnects and gaps](#7-client-sync-offline-reconnects-and-gaps)
-8. [Security](#8-security)
-9. [Limits](#9-limits)
-10. [Testing](#10-testing)
-11. [Design decisions](#11-design-decisions)
-12. [Known limitations and roadmap](#12-known-limitations-and-roadmap)
+8. [Presence and last seen](#8-presence-and-last-seen)
+9. [Group chats](#9-group-chats)
+10. [Security](#10-security)
+11. [Limits](#11-limits)
+12. [Testing](#12-testing)
+13. [Design decisions](#13-design-decisions)
+14. [Known limitations and roadmap](#14-known-limitations-and-roadmap)
 
 ---
 
@@ -85,18 +87,19 @@ server/
   src/app.ts                     Express app, routes, error handler
   src/auth.ts                    JWT sign and verify
   src/routes/                    auth, users, conversations (REST)
-  src/services/                  conversations.ts, messages.ts (business rules)
+  src/services/                  conversations.ts, messages.ts, groups.ts (business rules)
   src/realtime/protocol.ts       zod schemas for every WebSocket event
   src/realtime/server.ts         auth, heartbeat, rate limiting, event handlers
   src/realtime/connections.ts    which sockets belong to which user
-  tests/chat.test.ts             end-to-end tests
+  src/realtime/presence.ts       online / last seen, with a grace period
+  tests/                         end-to-end tests: chat, groups, presence (shared helpers.ts)
 
 client/
   src/lib/api.ts                 REST client
   src/lib/socket.ts              WebSocket: reconnect, backoff, heartbeat
   src/lib/store.ts               app state, event handling, outbox, catch-up
-  src/lib/messages.ts            pure logic: merging, gaps, ticks, unread counts
-  src/components/                AuthScreen, Sidebar, ChatWindow, ...
+  src/lib/messages.ts            pure logic: merging, gaps, ticks, unread counts, system message text
+  src/components/                AuthScreen, Sidebar, ChatWindow, GroupInfo, UserPicker, ...
 
 docs/
   architecture.md                this document
@@ -117,6 +120,7 @@ erDiagram
         string email UK
         string name
         string passwordHash
+        datetime lastSeenAt
     }
     Conversation {
         uuid id PK
@@ -130,6 +134,7 @@ erDiagram
         enum role
         int lastDeliveredSeq
         int lastReadSeq
+        int joinedSeq "sees messages after this"
     }
     Message {
         uuid id PK
@@ -137,7 +142,9 @@ erDiagram
         uuid senderId
         int seq "unique per conversation"
         string clientMsgId "unique per sender"
+        enum kind "TEXT or SYSTEM"
         string body
+        json meta "SYSTEM only"
     }
 ```
 
@@ -153,6 +160,9 @@ What each design choice is for:
   - unread count = `Conversation.lastSeq − lastReadSeq`
 
   Marking a whole chat as read is therefore one row update, however many messages it covers.
+- **`joinedSeq`** is the conversation's `lastSeq` when the member joined. History queries return only messages after it, so people added to a group see nothing from before they joined (see [9](#9-group-chats)).
+- **`Message.kind` and `meta`**: group changes ("Alice added Bob") are stored as `SYSTEM` messages in the same seq timeline as normal messages (see [9.2](#92-changes-are-messages)).
+- **`User.lastSeenAt`** is written when a user's last connection closes (see [8](#8-presence-and-last-seen)).
 
 ## 5. Life of a message
 
@@ -267,11 +277,86 @@ Catch-up asks for "after 4"                            → seq 3 is skipped
 | Messages | per conversation, sorted by `seq`, pending ones last | `mergeMessages()` deduplicates by id and replaces a pending bubble when its ack arrives |
 | Ticks | **derived** from other members' markers | In groups, a message turns blue only when every other member has read it (lowest marker) |
 | Unread count | **derived**: `lastSeq − my lastReadSeq` | Never stored. A stored counter incremented per message drifted when one message was counted twice; two numbers that only move forward cannot drift |
+| Conversations | per id, merged with `mergeConversation()` | A snapshot fetched from the server replaces local data, except `lastSeq` and the delivered/read markers, which only move forward. A snapshot can be older than local state: it may have been built before our own read receipt reached the server, and taking it as-is brought back an unread badge on a chat that was open on screen |
 | Typing | per conversation → user → expiry time | Never stored on the server. Sent at most every 2.5 s, shown for 3 s, cleared when that user's message arrives |
 
 The pure functions in `messages.ts` hold the logic that is easy to get wrong, so they can be unit-tested without React or a network.
 
-## 8. Security
+## 8. Presence and last seen
+
+A user is **online** while they have at least one open socket. When their last socket closes, the server records `User.lastSeenAt`, and the client shows "last seen today at 10:22".
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant S as Server
+    participant B as Bob (shares a chat with Alice)
+
+    A->>S: connects (first socket)
+    S-->>B: presence {online: true}
+    Note over A: Alice refreshes the page
+    A-xS: socket closes
+    Note over S: grace period starts (5 s)
+    A->>S: new socket within 5 s
+    Note over S: grace period cancelled, nothing announced
+    Note over A: Alice closes the app
+    A-xS: last socket closes
+    Note over S: 5 s pass with no new socket
+    S->>S: lastSeenAt = now
+    S-->>B: presence {online: false, lastSeenAt}
+```
+
+Design points ([presence.ts](../server/src/realtime/presence.ts)):
+
+- **Transitions, not sockets.** `addConnection` and `removeConnection` report whether this was the user's first or last socket. A second tab, or closing one of two tabs, announces nothing.
+- **Grace period.** Going offline is announced only after 5 seconds without a new socket. Without it, every page refresh would flash "last seen just now" to all of a user's contacts.
+- **Only contacts are told.** Presence goes only to people who share at least one conversation with the user, and `lastSeenAt` is only visible in the member lists of shared conversations.
+- **Snapshot plus events.** Conversation summaries include each member's `online` and `lastSeenAt`, so a client that reconnects gets the current state from its chat list refresh, and live `presence` events keep it current after that.
+- **Why not Redis yet?** With one server process, the in-memory connection registry knows exactly who is connected. Redis (keys with a TTL, refreshed by the heartbeat) becomes necessary once there are several processes and none of them sees every connection. That change belongs with the move to Pub/Sub ([14](#14-known-limitations-and-roadmap)), and only `presence.ts` has to change.
+
+## 9. Group chats
+
+### 9.1 Roles and rules
+
+| Action | Who | Rule |
+|---|---|---|
+| Create | anyone | The creator becomes `ADMIN`. At least one other person, at most 100 members |
+| Rename | admins | |
+| Add members | admins | New members see messages from the moment they were added, not older history |
+| Remove a member | admins | The removed person loses access to the whole conversation |
+| Leave | any member | If the last admin leaves, the longest-standing member becomes admin. The group is deleted when its last member leaves |
+
+Non-admin members get `403` for admin actions. Non-members get `404`, as everywhere else. Direct chats cannot be turned into groups.
+
+### 9.2 Changes are messages
+
+Every change is written in **one transaction** together with a `SYSTEM` message ([groups.ts](../server/src/services/groups.ts)):
+
+```
+BEGIN
+  lastSeq += 1 → INSERT message {kind: SYSTEM, meta: {action: "added", userIds: [...]}}
+  INSERT the new members, with joinedSeq = (that message's seq − 1)
+COMMIT
+```
+
+This gives three properties:
+
+- **One timeline.** Changes take a seq like any other message, so every member sees "Alice added Bob" at the same point between the same messages, and offline catch-up delivers changes with no extra mechanism.
+- **The member list and the timeline cannot disagree**, because both are written or neither is.
+- **New members start exactly at the "added" message.** `joinedSeq` is just below it, so the "added" message is the first thing they see. Their read markers start at the same point, so their unread count starts at 1 and the senders' read ticks are not held back by people who were never meant to read older messages.
+
+System messages store `meta` (what happened, to whom), not finished text. Clients build the text, so it can say "You added Bob" and use people's current names. Someone who was removed or left is no longer in the member list, so `meta.names` keeps a snapshot of every name the message mentions.
+
+### 9.3 Notifying members
+
+After a change, the server sends members:
+
+- `conversation.updated`, so they fetch the conversation again (title, members and roles)
+- `message.new`, with the system message
+
+A removed member gets `conversation.removed` instead, and their client drops the chat. If they were offline, the chat-list refresh on reconnect no longer includes it and the client drops it then. New groups reach other members as a `message.new` for a conversation the client does not know yet, which it then fetches. That is the same path as a stranger's first DM.
+
+## 10. Security
 
 | Concern | How it is handled |
 |---|---|
@@ -282,7 +367,7 @@ The pure functions in `messages.ts` hold the logic that is easy to get wrong, so
 | Abuse | WebSocket token bucket (10 events/s, burst 20), 16 KB frame limit, 100 KB JSON body limit, 4000-character messages, 5 s to authenticate |
 | Token storage (client) | `localStorage`, so a refresh keeps you signed in. Trade-off: any script on the page can read it, so an XSS bug would leak it. An httpOnly cookie avoids that but needs CSRF protection. React's escaping of rendered text is the main XSS defence today |
 
-## 9. Limits
+## 11. Limits
 
 | Limit | Value | Where |
 |---|---|---|
@@ -296,18 +381,20 @@ The pure functions in `messages.ts` hold the logic that is easy to get wrong, so
 | History page | 50 messages (catch-up pages of 100) | `lib/store.ts` |
 | Password | 8–128 characters | `routes/auth.ts` |
 | Token lifetime | 7 days | `auth.ts` |
+| Group size | 100 members | `services/groups.ts` |
+| Offline grace period | 5 s before "last seen" is announced | `realtime/presence.ts` |
 
-## 10. Testing
+## 12. Testing
 
 | Layer | What runs | Covers |
 |---|---|---|
-| Server end-to-end (`server/tests`) | A real HTTP server, real WebSocket clients and the docker-compose Postgres | Send/ack/deliver, retry deduplication, ordering of rapid sends, receipts and unread counts, outsiders blocked on REST and WebSocket, pagination, ping/pong, concurrent DM creation |
-| Client unit (`client/src/lib/*.test.ts`) | Pure functions | Merging and deduplication, ack replacing pending, gap detection, ticks in DMs and groups, unread counts |
-| Browser (manual script, not in the repo yet) | Two Chrome sessions driven by Playwright | Typing, all three ticks, offline sending, outbox flush, catch-up, no duplicate bubbles, session kept across refresh, phone layout |
+| Server end-to-end (`server/tests`, 27 tests) | A real HTTP server, real WebSocket clients and the docker-compose Postgres | Send/ack/deliver, retry deduplication, ordering of rapid sends, receipts and unread counts, outsiders blocked on REST and WebSocket, pagination, ping/pong, concurrent DM creation; groups (roles, history hidden from new members, removal, admin handover, rename); presence (online/offline, grace period, multiple tabs, privacy) |
+| Client unit (`client/src/lib/*.test.ts`, 17 tests) | Pure functions | Merging and deduplication, ack replacing pending, gap detection, ticks in DMs and groups, unread counts, system message text, forward-only conversation merging |
+| Browser (manual scripts, not in the repo yet) | Two and three Chrome sessions driven by Playwright | Typing, all three ticks, offline sending, outbox flush, catch-up, no duplicate bubbles, session kept across refresh, phone layout; creating, managing and leaving groups through the UI; online and last-seen in the header |
 
 Every concurrency bug described in this document was found by one of these tests, not by reading code. That is the main argument for testing against a real database and real sockets instead of mocks.
 
-## 11. Design decisions
+## 13. Design decisions
 
 | Decision | Alternatives | Why this one |
 |---|---|---|
@@ -318,9 +405,12 @@ Every concurrency bug described in this document was found by one of these tests
 | Messages stored once per conversation (fan-out on read) | A copy in each member's inbox (fan-out on write) | Simpler and cheaper for small chats and groups; fan-out on write pays off mainly for very large audiences |
 | REST for history, WebSocket for live events | Everything over WebSocket | History is paginated request/response data; REST gives caching, status codes and simple retries |
 | Derived unread counts and ticks | Stored counters | Cannot drift out of sync |
+| Group changes as SYSTEM messages in the seq timeline | A separate audit or events table | Changes arrive in order with the messages around them, and catch-up needs no second mechanism |
+| `joinedSeq` per member | Show new members the full history | Matches what people expect from a group: joining doesn't reveal earlier conversation |
+| Presence from the in-memory registry, with a 5 s grace period | Redis TTL keys now | Exact for one process and no extra infrastructure; Redis is needed with several processes, together with Pub/Sub |
 | Zustand plus pure helper functions | Redux, TanStack Query, React context | Small, with the real-time logic visible in one place; the helpers are unit-testable |
 
-## 12. Known limitations and roadmap
+## 14. Known limitations and roadmap
 
 **Single server process.** The connection registry ([connections.ts](../server/src/realtime/connections.ts)) is an in-memory map, so all users must be connected to the same process. To run several instances behind a load balancer, each instance would publish events through **Redis Pub/Sub** (or Streams) and deliver only to its own sockets.
 
@@ -339,12 +429,14 @@ Other known gaps:
 - Delivery is acknowledged for a chat's latest seq when the chat list is refreshed, even if that chat's messages have not been downloaded yet.
 - There is no token refresh or revocation: tokens are valid for 7 days, and signing out only forgets the token on that device.
 - Client and server types are kept in step by hand.
+- Removed members lose access to the group's whole history, not just to new messages.
+- Presence is not shown for groups, only in direct chats and in group member lists.
 
 Planned next, in order:
 
-1. **Presence and "last seen"** with Redis keys that expire, refreshed by the heartbeat
-2. **Group chats:** creation, admins, adding and removing members (the data model already supports them)
-3. **Media:** presigned uploads to object storage (MinIO locally, S3 or R2 in production), so files never pass through the WebSocket
-4. **Push notifications** (Web Push) for users with no open connection
-5. **Horizontal scaling** with Redis Pub/Sub, as above
-6. **End-to-end encryption** using the Signal protocol through `libsignal`, never hand-written crypto
+1. **Media:** presigned uploads to object storage (MinIO locally, S3 or R2 in production), so files never pass through the WebSocket
+2. **Push notifications** (Web Push) for users with no open connection
+3. **Horizontal scaling** with Redis Pub/Sub, as above, with presence moved to Redis at the same time
+4. **End-to-end encryption** using the Signal protocol through `libsignal`, never hand-written crypto
+
+Done: presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)).
