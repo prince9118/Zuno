@@ -10,3 +10,4 @@ export class HttpError extends Error {
 
 export const notFound = (what: string) => new HttpError(404, `${what} not found`, "not_found");
 export const badRequest = (message: string) => new HttpError(400, message, "bad_request");
+export const forbidden = (message: string) => new HttpError(403, message, "forbidden");

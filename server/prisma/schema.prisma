@@ -8,12 +8,14 @@ datasource db {
 }
 
 model User {
-  id           String   @id @default(uuid())
-  email        String   @unique
+  id           String    @id @default(uuid())
+  email        String    @unique
   name         String?
   passwordHash String
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  // When the user last disconnected. Shown as "last seen" while offline.
+  lastSeenAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
   memberships ConversationMember[]
   messages    Message[]
@@ -27,6 +29,14 @@ enum ConversationType {
 enum MemberRole {
   MEMBER
   ADMIN
+}
+
+enum MessageKind {
+  // Written by a user.
+  TEXT
+  // Written by the server about the conversation itself ("Alice added Bob").
+  // Part of the same seq timeline, so everyone sees changes in the same order.
+  SYSTEM
 }
 
 // A 1:1 chat is a conversation with exactly two members, so DMs and groups
@@ -56,6 +66,9 @@ model ConversationMember {
   lastDeliveredSeq Int        @default(0)
   // Highest seq this member has seen (blue tick). Unread = lastSeq - lastReadSeq.
   lastReadSeq      Int        @default(0)
+  // Conversation.lastSeq at the moment this member joined. Members only see
+  // messages after it, so people added to a group do not see older history.
+  joinedSeq        Int        @default(0)
   joinedAt         DateTime   @default(now())
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
@@ -66,7 +79,7 @@ model ConversationMember {
 }
 
 model Message {
-  id             String   @id @default(uuid())
+  id             String      @id @default(uuid())
   conversationId String
   senderId       String
   // Server-assigned position within the conversation. Clients sort by this,
@@ -75,8 +88,12 @@ model Message {
   // Client-generated id. A retried send carries the same id, so the server can
   // recognise it and avoid storing the message twice.
   clientMsgId    String
+  kind           MessageKind @default(TEXT)
   body           String
-  createdAt      DateTime @default(now())
+  // For SYSTEM messages: { action, userIds?, title?, names }. Clients render
+  // the text from this; "names" is a snapshot for people no longer in the chat.
+  meta           Json?
+  createdAt      DateTime    @default(now())
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)

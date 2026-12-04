@@ -1,8 +1,9 @@
 import { Prisma } from "../../generated/prisma/client";
 import { prisma } from "../db";
 import { badRequest, notFound } from "../errors";
+import { isOnline } from "../realtime/presence";
 
-const userSelect = { id: true, email: true, name: true } as const;
+const userSelect = { id: true, email: true, name: true, lastSeenAt: true } as const;
 
 /**
  * The single authorization check for conversations. Every route and every
@@ -84,6 +85,7 @@ function toSummary(m: MembershipWithConversation) {
     lastMessage: c.messages[0] ?? null,
     members: c.members.map((mm) => ({
       ...mm.user,
+      online: isOnline(mm.user.id),
       role: mm.role,
       lastDeliveredSeq: mm.lastDeliveredSeq,
       lastReadSeq: mm.lastReadSeq,
@@ -121,18 +123,19 @@ export async function getMessages(
   conversationId: string,
   opts: { before?: number; after?: number; limit: number },
 ) {
-  await assertMember(userId, conversationId);
+  // Members only see messages from after they joined.
+  const { joinedSeq } = await assertMember(userId, conversationId);
 
   if (opts.after !== undefined) {
     return prisma.message.findMany({
-      where: { conversationId, seq: { gt: opts.after } },
+      where: { conversationId, seq: { gt: Math.max(opts.after, joinedSeq) } },
       orderBy: { seq: "asc" },
       take: opts.limit,
     });
   }
 
   const page = await prisma.message.findMany({
-    where: { conversationId, ...(opts.before !== undefined && { seq: { lt: opts.before } }) },
+    where: { conversationId, seq: { gt: joinedSeq, ...(opts.before !== undefined && { lt: opts.before }) } },
     orderBy: { seq: "desc" },
     take: opts.limit,
   });

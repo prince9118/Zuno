@@ -11,17 +11,26 @@ import type { ServerEvent } from "./protocol";
  */
 const byUser = new Map<string, Set<WebSocket>>();
 
-export function addConnection(userId: string, ws: WebSocket) {
+/** Returns true when this is the user's first open socket (they just came online). */
+export function addConnection(userId: string, ws: WebSocket): boolean {
   let sockets = byUser.get(userId);
   if (!sockets) byUser.set(userId, (sockets = new Set()));
   sockets.add(ws);
+  return sockets.size === 1;
 }
 
-export function removeConnection(userId: string, ws: WebSocket) {
+/** Returns true when that was the user's last open socket. */
+export function removeConnection(userId: string, ws: WebSocket): boolean {
   const sockets = byUser.get(userId);
-  if (!sockets) return;
+  if (!sockets) return false;
   sockets.delete(ws);
-  if (sockets.size === 0) byUser.delete(userId);
+  if (sockets.size > 0) return false;
+  byUser.delete(userId);
+  return true;
+}
+
+export function isConnected(userId: string) {
+  return byUser.has(userId);
 }
 
 export function send(ws: WebSocket, event: ServerEvent) {

@@ -27,23 +27,31 @@ export const clientEvent = z.discriminatedUnion("type", [
 
 export type ClientEvent = z.infer<typeof clientEvent>;
 
-type Message = {
+export type WireMessage = {
   id: string;
   conversationId: string;
   senderId: string;
   seq: number;
   clientMsgId: string;
+  kind: "TEXT" | "SYSTEM";
   body: string;
+  meta: unknown;
   createdAt: Date;
 };
 
 export type ServerEvent =
   | { type: "auth.ok"; userId: string }
   // Single grey tick: the server stored the message.
-  | { type: "message.ack"; clientMsgId: string; message: Message }
-  | { type: "message.new"; message: Message }
+  | { type: "message.ack"; clientMsgId: string; message: WireMessage }
+  | { type: "message.new"; message: WireMessage }
   // Double grey tick (delivered) or blue tick (read) from another member.
   | { type: "receipt"; kind: "delivered" | "read"; conversationId: string; userId: string; seq: number }
   | { type: "typing"; conversationId: string; userId: string }
   | { type: "pong" }
+  // Someone you share a conversation with came online or went offline.
+  | { type: "presence"; userId: string; online: boolean; lastSeenAt: Date | null }
+  // Title, members or roles changed: fetch GET /api/conversations/:id again.
+  | { type: "conversation.updated"; conversationId: string }
+  // You were removed from (or left) a conversation.
+  | { type: "conversation.removed"; conversationId: string }
   | { type: "error"; code: string; message: string; ref?: string };

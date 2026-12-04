@@ -57,6 +57,55 @@ export async function sendMessage(senderId: string, input: SendInput) {
   }
 }
 
+export type SystemMeta =
+  | { action: "created"; title: string }
+  | { action: "added" | "removed"; userIds: string[] }
+  | { action: "left" }
+  | { action: "renamed"; title: string };
+
+/**
+ * Appends a SYSTEM message ("Alice added Bob") inside an existing transaction.
+ * It takes the next seq like any other message, so every member sees the
+ * change at the same point in the conversation.
+ */
+export async function appendSystemMessage(
+  tx: Prisma.TransactionClient,
+  conversationId: string,
+  actorId: string,
+  meta: SystemMeta,
+) {
+  // Snapshot of the names involved. Clients prefer current names, but someone
+  // who was removed or left is no longer in the member list, and "Alice removed
+  // Bob" must still be able to say "Bob".
+  const ids = [actorId, ...("userIds" in meta ? meta.userIds : [])];
+  const users = await tx.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } });
+  const names = Object.fromEntries(users.map((u) => [u.id, u.name || u.email]));
+
+  const { lastSeq: seq } = await tx.conversation.update({
+    where: { id: conversationId },
+    data: { lastSeq: { increment: 1 } },
+    select: { lastSeq: true },
+  });
+  const message = await tx.message.create({
+    data: {
+      conversationId,
+      senderId: actorId,
+      seq,
+      clientMsgId: crypto.randomUUID(),
+      kind: "SYSTEM",
+      body: "",
+      meta: { ...meta, names },
+    },
+  });
+  // The actor has obviously seen their own change. (They may have just left,
+  // in which case there is no membership row to update.)
+  await tx.conversationMember.updateMany({
+    where: { conversationId, userId: actorId },
+    data: { lastDeliveredSeq: seq, lastReadSeq: seq },
+  });
+  return message;
+}
+
 function findByClientId(senderId: string, clientMsgId: string) {
   return prisma.message.findUnique({
     where: { senderId_clientMsgId: { senderId, clientMsgId } },

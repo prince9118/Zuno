@@ -5,6 +5,7 @@ import { HttpError } from "../errors";
 import { getMemberIds } from "../services/conversations";
 import { markReceipt, sendMessage } from "../services/messages";
 import { addConnection, removeConnection, send, sendToUsers } from "./connections";
+import { configurePresence, userConnected, userDisconnected } from "./presence";
 import { clientEvent, type ClientEvent } from "./protocol";
 
 const AUTH_TIMEOUT_MS = 5_000;
@@ -26,7 +27,8 @@ type Conn = {
   queue: Promise<void>;
 };
 
-export function attachRealtime(server: Server) {
+export function attachRealtime(server: Server, options: { offlineGraceMs?: number } = {}) {
+  configurePresence(options);
   const wss = new WebSocketServer({ server, path: "/ws", maxPayload: MAX_FRAME_BYTES });
   const conns = new Set<Conn>();
 
@@ -68,7 +70,7 @@ export function attachRealtime(server: Server) {
     ws.on("close", () => {
       clearTimeout(authTimer);
       conns.delete(conn);
-      if (conn.userId) removeConnection(conn.userId, ws);
+      if (conn.userId) userDisconnected(conn.userId, removeConnection(conn.userId, ws));
     });
   });
 
@@ -92,8 +94,9 @@ async function handleFrame(conn: Conn, raw: string) {
     } catch {
       return ws.close(4001, "Invalid token");
     }
-    addConnection(conn.userId, ws);
-    return send(ws, { type: "auth.ok", userId: conn.userId });
+    const first = addConnection(conn.userId, ws);
+    send(ws, { type: "auth.ok", userId: conn.userId });
+    return userConnected(conn.userId, first);
   }
 
   // Answered before rate limiting: a busy client must still be able to tell
