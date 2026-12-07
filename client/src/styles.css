@@ -289,7 +289,8 @@ input, textarea { font: inherit; color: inherit; }
 .ticks.live .tick-path-2,
 .ticks.live.from-pending .tick-path-1 { stroke-dasharray: 1; stroke-dashoffset: 1; animation: draw 280ms var(--ease-out) forwards; }
 .ticks.live .tick-path-2 { animation-delay: 60ms; }
-.ticks.live.tick-read svg { animation: pop 420ms var(--ease-spring); }
+/* Animate the wrapper, not the svg: browsers can run a transform on an HTML element on the compositor. */
+.ticks.live.tick-read { animation: pop 420ms var(--ease-spring); }
 
 .retry {
   display: block; clear: both; margin-top: 6px; padding: 0; border: 0; background: none;

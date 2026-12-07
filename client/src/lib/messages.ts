@@ -62,15 +62,34 @@ export type Tick = "pending" | "failed" | "sent" | "delivered" | "read";
  * The tick shown on your own message. In a group it turns blue only once every
  * other member has read it, so it uses the lowest marker among them.
  */
-export function tickFor(message: ChatMessage, conversation: Conversation, myId: string): Tick {
+/**
+ * How far every other member has got: a message is delivered (or read) for
+ * everyone once its seq is at or below the lowest marker. Computed once per
+ * conversation, not once per message, so large groups stay cheap.
+ */
+export type ReceiptFloor = { read: number; delivered: number } | null;
+
+export function receiptFloor(conversation: Conversation, myId: string): ReceiptFloor {
+  let read = Infinity;
+  let delivered = Infinity;
+  for (const m of conversation.members) {
+    if (m.id === myId) continue;
+    if (m.lastReadSeq < read) read = m.lastReadSeq;
+    if (m.lastDeliveredSeq < delivered) delivered = m.lastDeliveredSeq;
+  }
+  return read === Infinity ? null : { read, delivered };
+}
+
+export function tickAt(message: ChatMessage, floor: ReceiptFloor): Tick {
   if (message.status !== "sent") return message.status;
-  const others = conversation.members.filter((m) => m.id !== myId);
-  if (others.length === 0) return "sent";
-  const minRead = Math.min(...others.map((m) => m.lastReadSeq));
-  const minDelivered = Math.min(...others.map((m) => m.lastDeliveredSeq));
-  if (minRead >= message.seq) return "read";
-  if (minDelivered >= message.seq) return "delivered";
+  if (!floor) return "sent";
+  if (floor.read >= message.seq) return "read";
+  if (floor.delivered >= message.seq) return "delivered";
   return "sent";
+}
+
+export function tickFor(message: ChatMessage, conversation: Conversation, myId: string): Tick {
+  return tickAt(message, receiptFloor(conversation, myId));
 }
 
 /**
