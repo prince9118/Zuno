@@ -1,11 +1,17 @@
 import { useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
-import { conversationTitle, isSystem, otherMember, systemText, tickFor, type Tick } from "../lib/messages";
+import { conversationTitle, isSystem, otherMember, systemText, tickFor } from "../lib/messages";
 import { useChat } from "../lib/store";
 import type { ChatMessage } from "../lib/types";
 import { AttachmentView } from "./AttachmentView";
 import { Avatar } from "./Avatar";
 import { formatClock, formatDay, formatLastSeen } from "./format";
 import { GroupInfo } from "./GroupInfo";
+import { AttachIcon, BackIcon, SendIcon } from "./Icons";
+import { Ticks } from "./Ticks";
+import { TypingDots } from "./TypingDots";
+
+/** Messages from one person within this long of each other are drawn as one group. */
+const RUN_GAP_MS = 5 * 60_000;
 
 const EMPTY: ChatMessage[] = [];
 
@@ -22,6 +28,14 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   const restoreFrom = useRef<number | null>(null);
   const loadingOlder = useRef(false);
   const [showInfo, setShowInfo] = useState(false);
+  // Messages already on screen. Only messages that arrive after the chat is
+  // open animate in; history and older pages appear without motion.
+  const known = useRef<Set<string> | null>(null);
+  useLayoutEffect(() => {
+    if (!messages.length) return;
+    known.current ??= new Set();
+    for (const m of messages) known.current.add(m.clientMsgId);
+  }, [messages]);
 
   // Keep the view in the right place when the message list changes:
   // - after loading older messages, keep what you were looking at in place
@@ -35,6 +49,19 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
     } else if (stickToBottom.current) {
       el.scrollTop = el.scrollHeight;
     }
+  }, [messages]);
+
+  // Stay on the newest message when the view changes size (a phone keyboard
+  // opening, the window resizing, a photo finishing loading).
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    for (const child of Array.from(el.children)) observer.observe(child);
+    return () => observer.disconnect();
   }, [messages]);
 
   async function onScroll() {
@@ -80,7 +107,7 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
       <main className="chat">
         <header className="chat-header">
           <button className="icon back" title="Back" onClick={() => openConversation(null)}>
-            ←
+            <BackIcon />
           </button>
           <button
             className="header-main"
@@ -93,6 +120,7 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
               <div className="title clip">{title}</div>
               <div className={`subtitle ${typingNames.length ? "typing" : ""} ${other?.online && !typingNames.length ? "online" : ""}`}>
                 {subtitle}
+                {typingNames.length > 0 && <TypingDots />}
               </div>
             </div>
           </button>
@@ -104,20 +132,30 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
             const prev = messages[i - 1];
             const newDay = !prev || formatDay(prev.createdAt) !== formatDay(m.createdAt);
             const mine = m.senderId === me.id;
+            const next = messages[i + 1];
+            const sameRun = (a?: ChatMessage, b?: ChatMessage) =>
+              !!a && !!b && !isSystem(a) && !isSystem(b) && a.senderId === b.senderId &&
+              formatDay(a.createdAt) === formatDay(b.createdAt) &&
+              Math.abs(Date.parse(b.createdAt) - Date.parse(a.createdAt)) < RUN_GAP_MS;
+            const runStart = newDay || !sameRun(prev, m);
+            const runEnd = !next || formatDay(next.createdAt) !== formatDay(m.createdAt) || !sameRun(m, next);
+            const entering = known.current !== null && restoreFrom.current === null && !known.current.has(m.clientMsgId);
             if (isSystem(m)) {
               return (
                 <div key={m.clientMsgId}>
                   {newDay && <div className="day">{formatDay(m.createdAt)}</div>}
-                  <div className="system-message">{systemText(m, conversation.members, me.id)}</div>
+                  <div className={`system-message ${entering ? "enter" : ""}`}>{systemText(m, conversation.members, me.id)}</div>
                 </div>
               );
             }
             return (
               <div key={m.clientMsgId}>
                 {newDay && <div className="day">{formatDay(m.createdAt)}</div>}
-                <div className={`bubble-row ${mine ? "mine" : ""}`}>
+                <div
+                  className={`bubble-row ${mine ? "mine" : ""} ${runStart ? "run-start" : ""} ${runEnd ? "run-end" : ""} ${entering ? "enter" : ""}`}
+                >
                   <div className={`bubble ${m.status}`}>
-                    {isGroup && !mine && (
+                    {isGroup && !mine && runStart && (
                       <div className="sender">{senderName(conversation.members, m.senderId)}</div>
                     )}
                     <AttachmentView message={m} />
@@ -148,23 +186,6 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
 function senderName(members: { id: string; name: string | null; email: string }[], id: string) {
   const m = members.find((x) => x.id === id);
   return m ? m.name || m.email : "Former member";
-}
-
-const tickLabel: Record<Tick, string> = {
-  pending: "Sending",
-  failed: "Not sent",
-  sent: "Sent",
-  delivered: "Delivered",
-  read: "Read",
-};
-
-function Ticks({ tick }: { tick: Tick }) {
-  const glyph = tick === "pending" ? "🕓" : tick === "failed" ? "!" : tick === "sent" ? "✓" : "✓✓";
-  return (
-    <span className={`ticks tick-${tick}`} title={tickLabel[tick]} aria-label={tickLabel[tick]}>
-      {glyph}
-    </span>
-  );
 }
 
 function Composer({ conversationId, onSent }: { conversationId: string; onSent: () => void }) {
@@ -226,7 +247,7 @@ function Composer({ conversationId, onSent }: { conversationId: string; onSent: 
         }}
       />
       <button type="button" className="attach" title="Attach a photo or file" onClick={() => fileInput.current?.click()}>
-        📎
+        <AttachIcon size={22} />
       </button>
       <textarea
         rows={1}
@@ -241,8 +262,8 @@ function Composer({ conversationId, onSent }: { conversationId: string; onSent: 
           if (e.target.value) notifyTyping(conversationId);
         }}
       />
-      <button type="submit" disabled={!text.trim()} title="Send">
-        ➤
+      <button type="submit" className="send" disabled={!text.trim()} title="Send">
+        <SendIcon size={22} />
       </button>
     </form>
   );

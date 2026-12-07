@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useChat } from "../lib/store";
+import { DeliveryDemo } from "./DeliveryDemo";
 
 export function AuthScreen() {
   const authenticate = useChat((s) => s.authenticate);
@@ -27,9 +28,19 @@ export function AuthScreen() {
 
   return (
     <div className="auth">
-      <form className="auth-card" onSubmit={onSubmit}>
-        <h1>Zuno</h1>
-        <p className="muted">{mode === "login" ? "Sign in to keep chatting" : "Create your account"}</p>
+      <section className="auth-intro">
+        <span className="wordmark">zuno</span>
+        <h1>Messages that always arrive.</h1>
+        <p>
+          Chats stay in order and show when each message is delivered and read, even when your connection drops
+          and comes back.
+        </p>
+        <DeliveryDemo />
+      </section>
+
+      <form className="auth-card" onSubmit={onSubmit} key={mode}>
+        <h2>{mode === "login" ? "Welcome back" : "Create your account"}</h2>
+        <p className="muted">{mode === "login" ? "Sign in to pick up where you left off." : "It takes less than a minute."}</p>
 
         {mode === "register" && (
           <label>

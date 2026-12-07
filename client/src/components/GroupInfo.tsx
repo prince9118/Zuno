@@ -3,6 +3,7 @@ import { useChat } from "../lib/store";
 import type { Conversation, User } from "../lib/types";
 import { Avatar } from "./Avatar";
 import { formatLastSeen } from "./format";
+import { CloseIcon } from "./Icons";
 import { UserPicker } from "./UserPicker";
 
 export function GroupInfo({ conversation, onClose }: { conversation: Conversation; onClose: () => void }) {
@@ -41,7 +42,7 @@ export function GroupInfo({ conversation, onClose }: { conversation: Conversatio
     <aside className="info-panel">
       <header className="chat-header">
         <button className="icon" title="Close" onClick={onClose}>
-          ×
+          <CloseIcon />
         </button>
         <div className="title">Group info</div>
       </header>

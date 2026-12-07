@@ -15,7 +15,7 @@ test("photos and files: upload, preview, signed download", async ({ browser, req
   });
 
   await test.step("bob's list previews it, and the real image loads from a signed URL", async () => {
-    await expect(chatItem(bob, "📷 Photo · our flag")).toBeVisible();
+    await expect(chatItem(bob, "📷 our flag")).toBeVisible();
     await chatItem(bob, "Alice").click();
     const img = bubble(bob, "our flag").locator(".attachment-image img");
     await expect(img).toHaveAttribute("src", /X-Amz-Signature/);

@@ -43,8 +43,12 @@ const PREVIEW_CHARS = 120;
 
 function preview(message: NewMessage) {
   const attachment = message.attachment as { name: string; contentType: string } | null | undefined;
-  const label = attachment ? (attachment.contentType.startsWith("image/") ? "📷 Photo" : `📎 ${attachment.name}`) : "";
-  const text = [label, message.body].filter(Boolean).join(" · ");
+  // Same wording as the chat list: a photo shows its caption, a file its name.
+  const text = !attachment
+    ? message.body
+    : attachment.contentType.startsWith("image/")
+      ? `📷 ${message.body || "Photo"}`
+      : `📎 ${attachment.name}`;
   return text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text;
 }
 

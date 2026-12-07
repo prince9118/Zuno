@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { User } from "../lib/types";
 import { Avatar } from "./Avatar";
+import { CheckIcon } from "./Icons";
 import { useUserSearch } from "./useUserSearch";
 
 /** Search people and select several. Used to create groups and to add members. */
@@ -48,7 +49,7 @@ export function UserPicker({
                 <div className="title clip">{u.name || u.email}</div>
                 <div className="preview clip">{u.email}</div>
               </div>
-              <span className={`check ${isSelected(u) ? "on" : ""}`}>{isSelected(u) ? "✓" : ""}</span>
+              <span className={`check ${isSelected(u) ? "on" : ""}`}>{isSelected(u) && <CheckIcon size={14} />}</span>
             </button>
           </li>
         ))}

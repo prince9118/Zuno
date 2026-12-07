@@ -144,8 +144,9 @@ export function previewText(conversation: Conversation, myId: string): string {
 export function messageText(message: { body: string; attachment?: { name: string; contentType: string } | null }) {
   const a = message.attachment;
   if (!a) return message.body;
-  const label = INLINE_IMAGE_TYPES.has(a.contentType) ? "📷 Photo" : `📎 ${a.name}`;
-  return message.body ? `${label} · ${message.body}` : label;
+  // A photo's caption says more than "Photo"; a file is best known by its name.
+  if (INLINE_IMAGE_TYPES.has(a.contentType)) return `📷 ${message.body || "Photo"}`;
+  return `📎 ${a.name}`;
 }
 
 /** The other person in a direct chat. */

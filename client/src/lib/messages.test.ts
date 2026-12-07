@@ -187,7 +187,8 @@ describe("messageText", () => {
   test("labels photos and files, keeping a caption", () => {
     expect(messageText({ body: "hi", attachment: null })).toBe("hi");
     expect(messageText({ body: "", attachment: photo })).toBe("📷 Photo");
-    expect(messageText({ body: "look", attachment: photo })).toBe("📷 Photo · look");
+    expect(messageText({ body: "look", attachment: photo })).toBe("📷 look");
+    expect(messageText({ body: "see this", attachment: pdf })).toBe("📎 report.pdf");
     expect(messageText({ body: "", attachment: pdf })).toBe("📎 report.pdf");
   });
 });

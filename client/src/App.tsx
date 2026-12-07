@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { AuthScreen } from "./components/AuthScreen";
 import { ChatWindow } from "./components/ChatWindow";
+import { ChatIcon } from "./components/Icons";
 import { Sidebar } from "./components/Sidebar";
 import { onOpenChat, registerServiceWorker, reportActiveChat } from "./lib/push";
 import { useChat } from "./lib/store";
@@ -31,7 +32,12 @@ export function App() {
     reportActiveChat(document.visibilityState === "visible" ? activeId : null);
   }, [activeId]);
 
-  if (booting) return <div className="splash">Zuno</div>;
+  if (booting)
+    return (
+      <div className="splash">
+        <span className="wordmark">zuno</span>
+      </div>
+    );
   if (!me) return <AuthScreen />;
 
   return (
@@ -41,8 +47,11 @@ export function App() {
         <ChatWindow key={activeId} conversationId={activeId} />
       ) : (
         <main className="empty-state">
-          <h2>Zuno</h2>
-          <p>Pick a chat, or start a new one with the + button.</p>
+          <span className="empty-mark">
+            <ChatIcon size={28} />
+          </span>
+          <h2>Pick a chat</h2>
+          <p>Or press + to start a new chat or group.</p>
         </main>
       )}
     </div>

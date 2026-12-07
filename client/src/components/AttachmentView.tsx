@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ChatMessage } from "../lib/types";
+import { DownloadIcon, FileIcon } from "./Icons";
 import { attachmentUrl, formatBytes, isInlineImage, localPreviews } from "../lib/uploads";
 
 const MAX_W = 280;
@@ -54,14 +55,16 @@ export function AttachmentView({ message }: { message: ChatMessage }) {
 
   return (
     <div className="attachment-file">
-      <span className="attachment-icon">📄</span>
+      <span className="attachment-icon">
+        <FileIcon size={22} />
+      </span>
       <span className="attachment-name">
         <strong title={info.name}>{info.name}</strong>
         <small>{formatBytes(info.size)}</small>
       </span>
       {url && (
         <a className="attachment-download" href={url} download={info.name} title="Download">
-          ⬇
+          <DownloadIcon size={18} />
         </a>
       )}
       {uploading && <Progress value={progress} />}

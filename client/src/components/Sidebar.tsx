@@ -3,6 +3,8 @@ import { conversationTitle, otherMember, previewText, unreadCount } from "../lib
 import { useChat } from "../lib/store";
 import type { User } from "../lib/types";
 import { Avatar } from "./Avatar";
+import { BellIcon, ChatIcon, CloseIcon, GroupIcon, PlusIcon, SignOutIcon } from "./Icons";
+import { TypingDots } from "./TypingDots";
 import { formatTime } from "./format";
 import { UserPicker } from "./UserPicker";
 import { useUserSearch } from "./useUserSearch";
@@ -18,39 +20,52 @@ export function Sidebar() {
   return (
     <aside className="sidebar">
       <header className="sidebar-header">
-        <Avatar name={me.name || me.email} />
-        <div className="grow">
-          <div className="title">{me.name || me.email}</div>
-          <div className={`status status-${status}`}>{statusLabel[status]}</div>
-        </div>
+        <span className="wordmark">zuno</span>
+        <div className="grow" />
         <div className="menu-anchor">
           <button
-            className="icon"
+            className={`icon new-button ${mode === "list" ? "" : "open"}`}
             title={mode === "list" ? "New chat or group" : "Close"}
+            aria-expanded={mode === "menu"}
             onClick={() => setMode(mode === "list" ? "menu" : "list")}
           >
-            {mode === "list" ? "+" : "×"}
+            {mode === "list" ? <PlusIcon /> : <CloseIcon />}
           </button>
           {mode === "menu" && (
             <div className="menu" role="menu">
               <button role="menuitem" onClick={() => setMode("new-chat")}>
+                <ChatIcon size={18} />
                 New chat
               </button>
               <button role="menuitem" onClick={() => setMode("new-group")}>
+                <GroupIcon size={18} />
                 New group
               </button>
               <NotificationsToggle />
             </div>
           )}
         </div>
-        <button className="icon" title="Sign out" onClick={useChat.getState().logout}>
-          ⏻
-        </button>
       </header>
 
-      {mode === "new-chat" && <NewChat onDone={() => setMode("list")} />}
-      {mode === "new-group" && <NewGroup onDone={() => setMode("list")} />}
-      {(mode === "list" || mode === "menu") && <ChatList />}
+      <div className="sidebar-body" key={mode === "menu" ? "list" : mode}>
+        {mode === "new-chat" && <NewChat onDone={() => setMode("list")} />}
+        {mode === "new-group" && <NewGroup onDone={() => setMode("list")} />}
+        {(mode === "list" || mode === "menu") && <ChatList />}
+      </div>
+
+      <footer className="me-bar">
+        <Avatar name={me.name || me.email} />
+        <div className="grow clip">
+          <div className="title clip">{me.name || me.email}</div>
+          <div className={`status status-${status}`}>
+            <span className="status-dot" aria-hidden="true" />
+            {statusLabel[status]}
+          </div>
+        </div>
+        <button className="icon" title="Sign out" onClick={useChat.getState().logout}>
+          <SignOutIcon />
+        </button>
+      </footer>
     </aside>
   );
 }
@@ -71,7 +86,7 @@ function ChatList() {
 
   return (
     <ul className="chat-list">
-      {sorted.length === 0 && <li className="muted pad">No chats yet. Press + to start one.</li>}
+      {sorted.length === 0 && <li className="list-empty">No chats yet. Press + to start one.</li>}
       {sorted.map((c) => {
         const title = conversationTitle(c, me.id);
         const typers = Object.keys(typing[c.id] ?? {});
@@ -92,8 +107,13 @@ function ChatList() {
                 <div className="row">
                   <span className={`preview clip ${typers.length ? "typing" : ""}`}>
                     {typers.length ? typingLabel : previewText(c, me.id)}
+                    {typers.length > 0 && <TypingDots />}
                   </span>
-                  {unread > 0 && <span className="badge">{unread}</span>}
+                  {unread > 0 && (
+                    <span className="badge" key={unread}>
+                      {unread}
+                    </span>
+                  )}
                 </div>
               </div>
             </button>
@@ -204,6 +224,7 @@ function NotificationsToggle() {
         }
       }}
     >
+      <BellIcon size={18} />
       {busy ? (state === "on" ? "Turning off…" : "Turning on…") : pushLabels[state]}
     </button>
   );
