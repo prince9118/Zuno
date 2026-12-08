@@ -19,6 +19,7 @@ model User {
 
   memberships       ConversationMember[]
   messages          Message[]
+  reactions         Reaction[]
   pushSubscriptions PushSubscription[]
 }
 
@@ -52,6 +53,12 @@ model Conversation {
   // Last sequence number handed out in this conversation. Incremented inside a
   // transaction, so every message gets a unique, gap-free, ordered seq.
   lastSeq   Int              @default(0)
+  // Last change number handed out here. Editing, deleting or reacting to a
+  // message gives it the next one, so a client that was offline can ask for
+  // "everything that changed after N" the same way it asks for new messages.
+  // A separate counter, because changes must not use up message seqs: those
+  // have to stay gap-free.
+  lastChangeSeq Int          @default(0)
   createdAt DateTime         @default(now())
   updatedAt DateTime         @updatedAt
 
@@ -97,14 +104,41 @@ model Message {
   // An image or file stored in object storage: { key, name, contentType,
   // size, width?, height? }. The bytes never pass through this server.
   attachment     Json?
+  // The message this one replies to, in the same conversation.
+  replyToId      String?
+  editedAt       DateTime?
+  // Deleted for everyone: the row stays, so seqs stay gap-free and replies
+  // still point somewhere, but its body, attachment and reactions are gone.
+  deletedAt      DateTime?
+  // Conversation.lastChangeSeq when this message last changed (0: never).
+  changeSeq      Int         @default(0)
   createdAt      DateTime    @default(now())
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  replyTo      Message?     @relation("Replies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies      Message[]    @relation("Replies")
+  reactions    Reaction[]
 
   // Also serves as the index for cursor pagination (conversationId, seq).
   @@unique([conversationId, seq])
   @@unique([senderId, clientMsgId])
+  // For catch-up of changes: "changed after N" in one conversation.
+  @@index([conversationId, changeSeq])
+}
+
+// One person's reaction to one message. One each, like a sticker you can swap:
+// reacting again replaces it.
+model Reaction {
+  messageId String
+  userId    String
+  emoji     String
+  createdAt DateTime @default(now())
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId])
 }
 
 // One browser (or device) that asked for push notifications. The endpoint is

@@ -97,9 +97,26 @@ export const api = {
   attachmentUrl: (conversationId: string, messageId: string) =>
     request<{ url: string; expiresAt: string }>(`/conversations/${conversationId}/messages/${messageId}/attachment`),
 
-  messages: (id: string, opts: { before?: number; after?: number; limit?: number } = {}) => {
+  editMessage: (conversationId: string, messageId: string, body: string) =>
+    request<{ message: Message }>(`/conversations/${conversationId}/messages/${messageId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ body }),
+    }),
+
+  deleteMessage: (conversationId: string, messageId: string) =>
+    request<{ message: Message }>(`/conversations/${conversationId}/messages/${messageId}`, { method: "DELETE" }),
+
+  /** Sets your reaction, replacing any earlier one; null removes it. */
+  react: (conversationId: string, messageId: string, emoji: string | null) =>
+    request<{ message: Message }>(`/conversations/${conversationId}/messages/${messageId}/reaction`, {
+      method: emoji ? "PUT" : "DELETE",
+      ...(emoji && { body: JSON.stringify({ emoji }) }),
+    }),
+
+  messages: (id: string, opts: { before?: number; after?: number; changedAfter?: number; limit?: number } = {}) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(opts)) if (v !== undefined) params.set(k, String(v));
-    return request<{ messages: Message[] }>(`/conversations/${id}/messages?${params}`);
+    // With changedAfter, lastChangeSeq says how far the server has checked.
+    return request<{ messages: Message[]; lastChangeSeq?: number }>(`/conversations/${id}/messages?${params}`);
   },
 };

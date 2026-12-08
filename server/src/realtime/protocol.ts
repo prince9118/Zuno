@@ -19,6 +19,7 @@ export const clientEvent = z.discriminatedUnion("type", [
     // May be empty when there is an attachment (a photo with no caption).
     body: z.string().trim().max(4000).default(""),
     attachment: attachmentSchema.optional(),
+    replyToId: z.uuid().optional(),
   }),
   z.object({ type: z.literal("message.delivered"), conversationId, seq }),
   z.object({ type: z.literal("message.read"), conversationId, seq }),
@@ -40,6 +41,12 @@ export type WireMessage = {
   body: string;
   meta: unknown;
   attachment: unknown;
+  replyToId: string | null;
+  editedAt: Date | null;
+  deletedAt: Date | null;
+  changeSeq: number;
+  reactions: { userId: string; emoji: string }[];
+  replyTo: unknown;
   createdAt: Date;
 };
 
@@ -48,6 +55,9 @@ export type ServerEvent =
   // Single grey tick: the server stored the message.
   | { type: "message.ack"; clientMsgId: string; message: WireMessage }
   | { type: "message.new"; message: WireMessage }
+  // A message was edited, deleted or reacted to. Carries the whole message,
+  // with its new changeSeq; the client replaces its copy.
+  | { type: "message.updated"; message: WireMessage }
   // Double grey tick (delivered) or blue tick (read) from another member.
   | { type: "receipt"; kind: "delivered" | "read"; conversationId: string; userId: string; seq: number }
   | { type: "typing"; conversationId: string; userId: string }

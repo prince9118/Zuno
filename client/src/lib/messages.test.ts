@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
+import { applyChanges, canEdit, contiguousSeq, groupReactions, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
 import type { ChatMessage, Conversation, Message } from "./types";
 
 const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
@@ -12,6 +12,12 @@ const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
   body: `message ${seq}`,
   attachment: null,
   meta: null,
+  replyToId: null,
+  replyTo: null,
+  editedAt: null,
+  deletedAt: null,
+  changeSeq: 0,
+  reactions: [],
   createdAt: new Date(seq * 1000).toISOString(),
 });
 
@@ -22,6 +28,33 @@ const pending = (clientMsgId: string): ChatMessage => ({
   clientMsgId,
   body: "draft",
   createdAt: new Date().toISOString(),
+});
+
+describe("changes to messages", () => {
+  const edited = (seq: number, changeSeq: number, body: string): Message => ({ ...msg(seq), body, changeSeq });
+  const bodies = (list: ChatMessage[]) => list.map((m) => m.body);
+
+  test("a newer version replaces the one held", () => {
+    const list = mergeMessages([], [msg(1), msg(2)]);
+    expect(bodies(applyChanges(list, [edited(2, 1, "fixed typo")]))).toEqual(["message 1", "fixed typo"]);
+  });
+
+  test("an older version never brings old text back", () => {
+    // The edit event arrived first, then a page of history fetched before it.
+    let list = mergeMessages([], [edited(1, 3, "final")]);
+    list = mergeMessages(list, [edited(1, 2, "earlier edit"), msg(2)]);
+    expect(bodies(list)).toEqual(["final", "message 2"]);
+    expect(applyChanges(list, [edited(1, 1, "first edit")])).toBe(list);
+  });
+
+  test("changes to messages that aren't loaded are ignored", () => {
+    const list = mergeMessages([], [msg(5)]);
+    expect(applyChanges(list, [edited(2, 1, "old message")])).toBe(list);
+  });
+
+  test("a deleted message is summarised as deleted", () => {
+    expect(messageText({ body: "", attachment: null, deletedAt: "2026-01-01" })).toBe("🚫 This message was deleted");
+  });
 });
 
 describe("mergeMessages", () => {
@@ -70,6 +103,7 @@ describe("tickFor", () => {
     type: "GROUP",
     title: null,
     lastSeq: 10,
+    lastChangeSeq: 0,
     updatedAt: "",
     lastMessage: null,
     members,
@@ -114,6 +148,7 @@ describe("unreadCount", () => {
     type: "DIRECT",
     title: null,
     lastSeq,
+    lastChangeSeq: 0,
     updatedAt: "",
     lastMessage: null,
     members: [
@@ -147,7 +182,7 @@ describe("system messages", () => {
   });
 
   test("chat list previews show system text, and sender names in groups", () => {
-    const base: Conversation = { id: "c", type: "GROUP", title: "T", lastSeq: 1, updatedAt: "", members, lastMessage: null };
+    const base: Conversation = { id: "c", type: "GROUP", title: "T", lastSeq: 1, lastChangeSeq: 0, updatedAt: "", members, lastMessage: null };
     expect(previewText({ ...base, lastMessage: sys("bob", { action: "left", names: {} }) }, "me")).toBe("Bob left");
     expect(previewText({ ...base, lastMessage: { ...msg(2), senderId: "bob", body: "hi" } }, "me")).toBe("Bob: hi");
     expect(previewText({ ...base, type: "DIRECT", lastMessage: { ...msg(2), senderId: "bob", body: "hi" } }, "me")).toBe("hi");
@@ -160,7 +195,7 @@ describe("mergeConversation", () => {
     lastDeliveredSeq: read, lastReadSeq: read, ...extra,
   });
   const conv = (lastSeq: number, members: ReturnType<typeof member>[], title = "T"): Conversation => ({
-    id: "c", type: "GROUP", title, lastSeq, updatedAt: "", lastMessage: null, members,
+    id: "c", type: "GROUP", title, lastSeq, lastChangeSeq: 0, updatedAt: "", lastMessage: null, members,
   });
 
   test("an older snapshot cannot move read markers backwards (no unread badge on an open chat)", () => {
@@ -190,5 +225,27 @@ describe("messageText", () => {
     expect(messageText({ body: "look", attachment: photo })).toBe("📷 look");
     expect(messageText({ body: "see this", attachment: pdf })).toBe("📎 report.pdf");
     expect(messageText({ body: "", attachment: pdf })).toBe("📎 report.pdf");
+  });
+});
+
+describe("canEdit and groupReactions", () => {
+  test("only your own text message, only for 15 minutes", () => {
+    const m = { ...msg(1), status: "sent" as const, createdAt: new Date(0).toISOString() };
+    expect(canEdit(m, "me", 14 * 60_000)).toBe(true);
+    expect(canEdit(m, "me", 16 * 60_000)).toBe(false);
+    expect(canEdit(m, "bob", 0)).toBe(false);
+    expect(canEdit({ ...m, deletedAt: "x" }, "me", 0)).toBe(false);
+  });
+
+  test("groups reactions by emoji in first-use order", () => {
+    const groups = groupReactions([
+      { userId: "a", emoji: "👍" },
+      { userId: "b", emoji: "😂" },
+      { userId: "c", emoji: "👍" },
+    ]);
+    expect(groups).toEqual([
+      { emoji: "👍", userIds: ["a", "c"] },
+      { emoji: "😂", userIds: ["b"] },
+    ]);
   });
 });

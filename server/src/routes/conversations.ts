@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { hubOf } from "../context";
 import { requireAuth } from "../middleware/requireAuth";
@@ -6,10 +6,13 @@ import type { Hub } from "../realtime/hub";
 import type { WireMessage } from "../realtime/protocol";
 import {
   findOrCreateDirect,
+  getChanges,
   getConversationSummary,
+  getMemberIdsWhoSee,
   getMessages,
   listConversations,
 } from "../services/conversations";
+import { deleteMessage, editMessage, reactToMessage } from "../services/messages";
 import { addMembers, createGroup, MAX_GROUP_MEMBERS, removeMember, renameGroup } from "../services/groups";
 import { attachmentDownload } from "../services/uploads";
 
@@ -97,17 +100,61 @@ const messagesQuery = z
   .object({
     before: z.coerce.number().int().positive().optional(),
     after: z.coerce.number().int().nonnegative().optional(),
+    changedAfter: z.coerce.number().int().nonnegative().optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
   })
-  .refine((q) => q.before === undefined || q.after === undefined, {
-    message: "Use either before or after, not both",
+  .refine((q) => [q.before, q.after, q.changedAfter].filter((v) => v !== undefined).length <= 1, {
+    message: "Use only one of before, after and changedAfter",
   });
 
 router.get("/:id/messages", async (req, res) => {
   const query = messagesQuery.parse(req.query);
+  if (query.changedAfter !== undefined) {
+    res.json(await getChanges(res.locals.userId, req.params.id, query.changedAfter, query.limit));
+    return;
+  }
   res.json({ messages: await getMessages(res.locals.userId, req.params.id, query) });
 });
 
+/**
+ * Edits, deletes and reactions go over HTTP rather than the WebSocket: the
+ * person making the change waits for the answer anyway, and HTTP gives them a
+ * status code and an error message for free. Everyone else in the chat
+ * (including the person's other tabs) hears about it as message.updated.
+ */
+async function respondWithChange(
+  req: Request<{ id: string }>,
+  res: Response,
+  result: { message: WireMessage; changed: boolean },
+) {
+  if (result.changed) {
+    const members = await getMemberIdsWhoSee(req.params.id, result.message.seq);
+    hubOf(req).sendToUsers(members, { type: "message.updated", message: result.message });
+  }
+  res.json({ message: result.message });
+}
+
+const editSchema = z.object({ body: z.string().trim().max(4000) });
+// Short: one emoji, possibly with skin tone and joiners, never a sentence.
+const reactionSchema = z.object({ emoji: z.string().trim().min(1).max(16) });
+
+router.patch("/:id/messages/:messageId", async (req, res) => {
+  const { body } = editSchema.parse(req.body);
+  await respondWithChange(req, res, await editMessage(res.locals.userId, req.params.id, req.params.messageId, body));
+});
+
+router.delete("/:id/messages/:messageId", async (req, res) => {
+  await respondWithChange(req, res, await deleteMessage(res.locals.userId, req.params.id, req.params.messageId));
+});
+
+router.put("/:id/messages/:messageId/reaction", async (req, res) => {
+  const { emoji } = reactionSchema.parse(req.body);
+  await respondWithChange(req, res, await reactToMessage(res.locals.userId, req.params.id, req.params.messageId, emoji));
+});
+
+router.delete("/:id/messages/:messageId/reaction", async (req, res) => {
+  await respondWithChange(req, res, await reactToMessage(res.locals.userId, req.params.id, req.params.messageId, null));
+});
 
 // A short-lived link to a message's image or file. Fetched by the client when
 // it needs it, because <img src> cannot send an Authorization header.

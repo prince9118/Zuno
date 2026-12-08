@@ -289,7 +289,7 @@ stateDiagram-v2
 
 1. **Flush the outbox.** Every message still pending is sent again with its original `clientMsgId` (safe because of [6.2](#62-no-duplicates-idempotent-sends)).
 2. **Refresh the chat list**, to pick up new chats, unread counts and other members' receipt markers.
-3. **Catch up** on every chat whose history is loaded: `GET /messages?after=<seq>`, page by page.
+3. **Catch up** on every chat whose history is loaded: `GET /messages?after=<seq>`, page by page, then `GET /messages?changedAfter=<n>` for edits, deletes and reactions ([7.5](#75-changes-to-existing-messages)).
 4. **Acknowledge delivery** (`message.delivered`) for anything newer than this device's delivered marker.
 5. **Mark the open chat as read**, if the tab is visible.
 
@@ -317,6 +317,31 @@ Catch-up asks for "after 4"                            → seq 3 is skipped
 | Typing | per conversation → user → expiry time | Never stored on the server. Sent at most every 2.5 s, shown for 3 s, cleared when that user's message arrives |
 
 The pure functions in `messages.ts` hold the logic that is easy to get wrong, so they can be unit-tested without React or a network.
+
+### 7.5 Changes to existing messages
+
+Replies, reactions, edits and deletes for everyone. A reply is an ordinary new message with a `replyToId`, so it needs nothing new. The other three change messages that already exist, and that breaks the catch-up above: it fetches messages by `seq`, and an edited message keeps its old `seq`. A device that was offline during an edit would show the old text forever.
+
+The fix is a second counter per conversation, `lastChangeSeq`, used the same way as `lastSeq`:
+
+```
+Bob reacts 👍 to message 12       → change 1, stamped on message 12
+Alice edits message 9             → change 2, stamped on message 9
+Alice deletes message 12          → change 3, stamped on message 12
+Carol was offline, last saw change 0:
+  GET /messages?changedAfter=0    → [message 9 (change 2), message 12 (change 3)]
+```
+
+Each message appears once, in its current state, so a reaction that was later deleted never reaches Carol.
+
+- **Why not a new seq per change?** Message seqs must stay gap-free: `contiguousSeq()` and the unread count depend on it. Changes therefore get their own numbers.
+- **Ordering.** Taking the next change number locks the conversation row, as sending does, so changes to one conversation are committed one at a time, in number order. A change that turns out to change nothing (the same text, the same emoji) rolls back and leaves no gap.
+- **Race-safe checks.** "Not deleted yet" is checked again inside the transaction, in the `UPDATE`'s `WHERE` clause. Otherwise an edit from one tab could land on a message just deleted from another.
+- **Old copies never win.** A page of history fetched before an edit can arrive after the edit event. `mergeMessages()` and `applyChanges()` keep whichever copy has the higher `changeSeq`.
+- **Lost updates.** The client moves its change number forward only one step at a time. A `message.updated` that skips a number means one was lost on a dead socket, so the client catches up straight away, as it does for message gaps.
+- **History stays private.** People added to a group don't see older messages ([9](#9-group-chats)). So changes to those messages are sent only to members who joined before them, and a reply quoting one shows "From before you joined" instead of its text. Those members never receive some change numbers, so the change catch-up returns `lastChangeSeq` as well, and the client sets its number to it after the last page.
+- **Delete keeps the row.** A deleted message stays as a placeholder with its `seq`, so seqs stay gap-free and replies still point somewhere. Its text, file and reactions are removed. The file is removed from storage only after the delete is committed.
+- **HTTP, not the WebSocket.** The person making the change waits for the result anyway, and HTTP gives them a status and an error message without extra protocol. Everyone else hears about it as `message.updated`. The client doesn't change the screen before the server answers: an edit can be refused (after 15 minutes, or if the message was deleted meanwhile), and taking back a change the user already saw is worse than a short wait.
 
 ## 8. Presence and last seen
 
@@ -560,6 +585,7 @@ Every concurrency bug described in this document was found by one of these tests
 | Presigned uploads straight to storage | Uploading through the server or the WebSocket | The server never handles file bytes; storage does what it's built for |
 | Check the stored object when the message is sent | Trust the client's description | A presigned URL doesn't enforce size or type |
 | Web Push with VAPID | Polling, a native app, third-party notification services | Standard in all major browsers, works with the tab closed, and the payload is encrypted end to end to the browser |
+| A separate change counter for edits, deletes and reactions | A new seq per change; refetching whole chats on reconnect | Keeps message seqs gap-free, and catch-up stays one indexed query |
 | Zustand plus pure helper functions | Redux, TanStack Query, React context | Small, with the real-time logic visible in one place; the helpers are unit-testable |
 
 ## 17. Known limitations and roadmap
@@ -578,4 +604,4 @@ Known gaps:
 
 Planned next: **end-to-end encryption** with the Signal protocol through `libsignal`, never hand-written crypto. It changes most of the design: the server would store only ciphertext, so it could no longer check what is sent, build notification previews or search messages, and every device would need its own keys. It is a separate project rather than a feature.
 
-Done: presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)), several server instances ([10](#10-running-several-server-instances)), photos and files ([11](#11-photos-and-files)), push notifications ([12](#12-push-notifications)).
+Done: replies, reactions, edits and deletes ([7.5](#75-changes-to-existing-messages)), presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)), several server instances ([10](#10-running-several-server-instances)), photos and files ([11](#11-photos-and-files)), push notifications ([12](#12-push-notifications)).

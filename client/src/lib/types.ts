@@ -21,6 +21,23 @@ export type Attachment = {
   height?: number;
 };
 
+export type Reaction = { userId: string; emoji: string };
+
+/**
+ * The message a reply quotes, as the server sent it with the reply.
+ * `unavailable` means it is from before you joined, so its text is hidden.
+ */
+export type Quoted = {
+  id: string;
+  seq: number;
+  senderId: string;
+  kind: "TEXT" | "SYSTEM";
+  body: string;
+  attachment: Attachment | null;
+  deletedAt: string | null;
+  unavailable?: boolean;
+};
+
 export type Message = {
   id: string;
   conversationId: string;
@@ -31,6 +48,14 @@ export type Message = {
   body: string;
   meta: SystemMeta | null;
   attachment: Attachment | null;
+  replyToId: string | null;
+  replyTo: Quoted | null;
+  editedAt: string | null;
+  /** Deleted for everyone: body and attachment are empty. */
+  deletedAt: string | null;
+  /** The conversation's change number when this message last changed; 0 if it never did. */
+  changeSeq: number;
+  reactions: Reaction[];
   createdAt: string;
 };
 
@@ -47,6 +72,8 @@ export type Conversation = {
   type: "DIRECT" | "GROUP";
   title: string | null;
   lastSeq: number;
+  /** Highest change number (edit, delete, reaction) handed out in this chat. */
+  lastChangeSeq: number;
   updatedAt: string;
   lastMessage: Message | null;
   members: Member[];
@@ -74,12 +101,16 @@ export type ChatMessage =
       progress?: number;
       /** Shown while uploading, so a photo appears instantly. */
       file?: { name: string; contentType: string; size: number; width?: number; height?: number };
+      replyToId?: string;
+      /** Shown while sending, so the quote appears instantly. */
+      replyTo?: Quoted;
     };
 
 export type ServerEvent =
   | { type: "auth.ok"; userId: string }
   | { type: "message.ack"; clientMsgId: string; message: Message }
   | { type: "message.new"; message: Message }
+  | { type: "message.updated"; message: Message }
   | { type: "receipt"; kind: "delivered" | "read"; conversationId: string; userId: string; seq: number }
   | { type: "typing"; conversationId: string; userId: string }
   | { type: "presence"; userId: string; online: boolean; lastSeenAt: string | null }
@@ -88,6 +119,13 @@ export type ServerEvent =
   | { type: "error"; code: string; message: string; ref?: string };
 
 export type ClientEvent =
-  | { type: "message.send"; conversationId: string; clientMsgId: string; body: string; attachment?: Attachment }
+  | {
+      type: "message.send";
+      conversationId: string;
+      clientMsgId: string;
+      body: string;
+      attachment?: Attachment;
+      replyToId?: string;
+    }
   | { type: "message.delivered" | "message.read"; conversationId: string; seq: number }
   | { type: "typing"; conversationId: string };

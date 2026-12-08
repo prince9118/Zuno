@@ -1,8 +1,8 @@
 import { create } from "zustand";
 import { ApiError, api, setToken, setUnauthorizedHandler } from "./api";
-import { contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages } from "./messages";
+import { applyChanges, contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages } from "./messages";
 import { ChatSocket, type SocketStatus } from "./socket";
-import type { Attachment, ChatMessage, Conversation, Message, ServerEvent, User } from "./types";
+import type { Attachment, ChatMessage, Conversation, Message, Quoted, ServerEvent, User } from "./types";
 import { forgetPush } from "./push";
 import { checkFile, imageSize, localPreviews, uploadFile } from "./uploads";
 
@@ -21,6 +21,8 @@ type State = {
   activeId: string | null;
   /** conversationId → userId → time the "typing..." label should disappear */
   typing: Record<string, Record<string, number>>;
+  /** A short message for the user, such as why an edit was refused. */
+  notice: string | null;
 
   restoreSession: () => Promise<void>;
   authenticate: (mode: "login" | "register", data: { email: string; password: string; name?: string }) => Promise<void>;
@@ -33,7 +35,13 @@ type State = {
   removeMember: (id: string, userId: string) => Promise<void>;
   leaveGroup: (id: string) => Promise<void>;
   loadOlder: (id: string) => Promise<void>;
-  sendMessage: (conversationId: string, body: string) => void;
+  /** Sends a text message, optionally as a reply to another message. */
+  sendMessage: (conversationId: string, body: string, replyTo?: Message) => void;
+  editMessage: (message: Message, body: string) => Promise<void>;
+  deleteMessage: (message: Message) => Promise<void>;
+  /** Sets your reaction to a message; null removes it. */
+  react: (message: Message, emoji: string | null) => Promise<void>;
+  showNotice: (text: string) => void;
   /** Uploads a file, then sends it as a message with an optional caption. */
   sendFile: (conversationId: string, file: File, caption?: string) => Promise<void>;
   retry: (clientMsgId: string) => void;
@@ -50,6 +58,14 @@ const socket = new ChatSocket({
 });
 
 const lastTypingSent: Record<string, number> = {};
+/**
+ * conversationId → highest change number whose effect we hold. Only for chats
+ * whose messages are loaded. After a reconnect, everything that changed after
+ * it is fetched (see catchUp).
+ */
+const changeCursor = new Map<string, number>();
+const NOTICE_MS = 4_000;
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 /** Files of messages still sending, kept so a failed upload can be retried. */
 const pendingFiles = new Map<string, File>();
 
@@ -62,6 +78,7 @@ export const useChat = create<State>()((set, get) => ({
   hasOlder: {},
   activeId: null,
   typing: {},
+  notice: null,
 
   async restoreSession() {
     const token = localStorage.getItem(TOKEN_KEY);
@@ -94,14 +111,19 @@ export const useChat = create<State>()((set, get) => ({
     void forgetPush(localStorage.getItem(TOKEN_KEY));
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
-    set({ me: null, conversations: {}, messages: {}, hasOlder: {}, activeId: null, typing: {}, status: "offline" });
+    changeCursor.clear();
+    set({ me: null, conversations: {}, messages: {}, hasOlder: {}, activeId: null, typing: {}, notice: null, status: "offline" });
   },
 
   async openConversation(id) {
     set({ activeId: id });
     if (!id) return;
     if (!get().messages[id]) {
+      // Read before fetching: the page is at least as new as this, so every
+      // change up to it is already in the page.
+      const changesSeen = get().conversations[id]?.lastChangeSeq ?? 0;
       const { messages } = await api.messages(id, { limit: PAGE_SIZE });
+      if (!changeCursor.has(id)) changeCursor.set(id, changesSeen);
       addMessages(id, messages);
       set((s) => ({ hasOlder: { ...s.hasOlder, [id]: messages.length === PAGE_SIZE } }));
     }
@@ -148,7 +170,7 @@ export const useChat = create<State>()((set, get) => ({
     set((s) => ({ hasOlder: { ...s.hasOlder, [id]: messages.length === PAGE_SIZE } }));
   },
 
-  sendMessage(conversationId, body) {
+  sendMessage(conversationId, body, replyTo) {
     const me = get().me!;
     const message: ChatMessage = {
       status: "pending",
@@ -159,6 +181,7 @@ export const useChat = create<State>()((set, get) => ({
       clientMsgId: crypto.randomUUID(),
       body,
       createdAt: new Date().toISOString(),
+      ...(replyTo && { replyToId: replyTo.id, replyTo: quoteOf(replyTo) }),
     };
     set((s) => ({ messages: { ...s.messages, [conversationId]: [...(s.messages[conversationId] ?? []), message] } }));
     // The recipient hides "typing…" when this message arrives, so the next
@@ -166,7 +189,29 @@ export const useChat = create<State>()((set, get) => ({
     delete lastTypingSent[conversationId];
     // If we're offline this returns false and the message stays pending.
     // resync() sends every pending message once the socket is back.
-    socket.send({ type: "message.send", conversationId, clientMsgId: message.clientMsgId, body });
+    sendPending(message);
+  },
+
+  // Edits, deletes and reactions wait for the server instead of changing the
+  // screen first: they can be refused (too late to edit, deleted meanwhile),
+  // and undoing a change the user already saw is worse than a short wait.
+  // Offline, they fail straight away with a clear message.
+  async editMessage(message, body) {
+    await change(() => api.editMessage(message.conversationId, message.id, body));
+  },
+
+  async deleteMessage(message) {
+    await change(() => api.deleteMessage(message.conversationId, message.id));
+  },
+
+  async react(message, emoji) {
+    await change(() => api.react(message.conversationId, message.id, emoji));
+  },
+
+  showNotice(text) {
+    clearTimeout(noticeTimer);
+    set({ notice: text });
+    noticeTimer = setTimeout(() => set({ notice: null }), NOTICE_MS);
   },
 
   async sendFile(conversationId, file, caption = "") {
@@ -296,6 +341,19 @@ function catchUp(conversationId: string): Promise<void> {
         if (messages.length < 100) break;
         after = messages[messages.length - 1].seq;
       }
+      // Then edits, deletes and reactions to messages we already had.
+      let changedAfter = changeCursor.get(conversationId) ?? 0;
+      for (;;) {
+        const { messages, lastChangeSeq = 0 } = await api.messages(conversationId, { changedAfter, limit: 100 });
+        changeMessages(conversationId, messages);
+        if (messages.length < 100) {
+          // Every change up to lastChangeSeq is applied now, including the
+          // ones to messages we can't see and so never receive.
+          changeCursor.set(conversationId, Math.max(changeCursor.get(conversationId) ?? 0, lastChangeSeq));
+          break;
+        }
+        changedAfter = messages[messages.length - 1].changeSeq;
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) forgetConversation(conversationId);
       else throw err;
@@ -342,6 +400,22 @@ async function handleEvent(event: ServerEvent) {
         socket.send({ type: "message.delivered", conversationId: id, seq: message.seq });
         useChat.getState().markRead(id); // no-op unless this chat is open and visible
       }
+      return;
+    }
+
+    case "message.updated": {
+      const { message } = event;
+      const id = message.conversationId;
+      if (!useChat.getState().messages[id]) {
+        // Chat not loaded: only the preview in the chat list can be affected.
+        updateLastMessage(message);
+        return;
+      }
+      const seen = changeCursor.get(id) ?? 0;
+      changeMessages(id, [message]);
+      // Change numbers are handed out one at a time. A jump means an update
+      // was lost on its way to us: fetch the missing ones now.
+      if (message.changeSeq > seen + 1) void catchUp(id);
       return;
     }
 
@@ -401,6 +475,50 @@ function addMessages(conversationId: string, incoming: Message[]) {
   }));
 }
 
+/**
+ * Applies newer versions of loaded messages and moves the change cursor
+ * forward. The cursor only advances without gaps, so a lost update is
+ * fetched again rather than skipped.
+ */
+function changeMessages(conversationId: string, changed: Message[]) {
+  if (changed.length === 0) return;
+  useChat.setState((s) => {
+    const list = s.messages[conversationId];
+    return list ? { messages: { ...s.messages, [conversationId]: applyChanges(list, changed) } } : {};
+  });
+  let cursor = changeCursor.get(conversationId) ?? 0;
+  for (const m of [...changed].sort((a, b) => a.changeSeq - b.changeSeq)) {
+    if (m.changeSeq === cursor + 1) cursor = m.changeSeq;
+  }
+  changeCursor.set(conversationId, cursor);
+  for (const m of changed) updateLastMessage(m);
+}
+
+/** Keeps the chat list preview in step when its last message changes. */
+function updateLastMessage(message: Message) {
+  const c = useChat.getState().conversations[message.conversationId];
+  if (!c?.lastMessage || c.lastMessage.id !== message.id || c.lastMessage.changeSeq >= message.changeSeq) return;
+  upsertConversation({ ...c, lastMessage: message, lastChangeSeq: Math.max(c.lastChangeSeq, message.changeSeq) });
+}
+
+/** Runs an edit, delete or reaction request and applies the result, or tells the user why it failed. */
+async function change(request: () => Promise<{ message: Message }>) {
+  const { status, showNotice } = useChat.getState();
+  if (status !== "online") return showNotice("You're offline. Try again when you're back online.");
+  try {
+    const { message } = await request();
+    changeMessages(message.conversationId, [message]);
+  } catch (err) {
+    showNotice(err instanceof ApiError ? err.message : "Couldn't reach the server. Try again.");
+  }
+}
+
+/** What a reply shows of the message it answers, before the server has stored the reply. */
+function quoteOf(m: Message): Quoted {
+  const { id, seq, senderId, kind, body, attachment, deletedAt } = m;
+  return { id, seq, senderId, kind, body, attachment, deletedAt };
+}
+
 async function refreshConversation(id: string) {
   try {
     upsertConversation((await api.conversation(id)).conversation);
@@ -414,6 +532,7 @@ function forgetConversation(id: string) {
   useChat.setState((s) => {
     const { [id]: _c, ...conversations } = s.conversations;
     const { [id]: _m, ...messages } = s.messages;
+    changeCursor.delete(id);
     return { conversations, messages, activeId: s.activeId === id ? null : s.activeId };
   });
 }
@@ -474,6 +593,7 @@ function sendPending(m: Extract<ChatMessage, { status: "pending" | "failed" }>) 
     clientMsgId: m.clientMsgId,
     body: m.body,
     ...(m.attachment && { attachment: m.attachment }),
+    ...(m.replyToId && { replyToId: m.replyToId }),
   });
 }
 

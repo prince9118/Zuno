@@ -1,6 +1,7 @@
 import { Prisma } from "../../generated/prisma/client";
 import { prisma } from "../db";
 import { badRequest, notFound } from "../errors";
+import { forViewer, messageInclude } from "./messageShape";
 
 const userSelect = { id: true, email: true, name: true, lastSeenAt: true } as const;
 
@@ -22,6 +23,19 @@ export async function assertMember(userId: string, conversationId: string) {
 export async function getMemberIds(conversationId: string) {
   const members = await prisma.conversationMember.findMany({
     where: { conversationId },
+    select: { userId: true },
+  });
+  return members.map((m) => m.userId);
+}
+
+/**
+ * Members who can see a message: those who joined before it was sent.
+ * Edits and reactions go only to them, so a member added later doesn't learn
+ * about history they aren't shown.
+ */
+export async function getMemberIdsWhoSee(conversationId: string, seq: number) {
+  const members = await prisma.conversationMember.findMany({
+    where: { conversationId, joinedSeq: { lt: seq } },
     select: { userId: true },
   });
   return members.map((m) => m.userId);
@@ -63,7 +77,7 @@ const summaryInclude = {
   conversation: {
     include: {
       members: { include: { user: { select: userSelect } } },
-      messages: { orderBy: { seq: "desc" }, take: 1 },
+      messages: { orderBy: { seq: "desc" }, take: 1, include: messageInclude },
     },
   },
 } as const;
@@ -79,9 +93,10 @@ function toSummary(m: MembershipWithConversation) {
     type: c.type,
     title: c.title,
     lastSeq: c.lastSeq,
+    lastChangeSeq: c.lastChangeSeq,
     updatedAt: c.updatedAt,
     unreadCount: c.lastSeq - m.lastReadSeq,
-    lastMessage: c.messages[0] ?? null,
+    lastMessage: c.messages[0] ? forViewer(c.messages[0], m.joinedSeq) : null,
     members: c.members.map((mm) => ({
       ...mm.user,
       role: mm.role,
@@ -111,31 +126,49 @@ export async function listConversations(userId: string) {
 }
 
 /**
+ * Messages that changed after `changedAfter`, plus the conversation's change
+ * number at the time of the query. Some changes are to messages this member
+ * can't see, so the client can't rely on the numbers it receives to know it is
+ * up to date: once it has read every page, it is up to date to `lastChangeSeq`.
+ * Read before the messages, so every change up to it is in the result.
+ */
+export async function getChanges(userId: string, conversationId: string, changedAfter: number, limit: number) {
+  await assertMember(userId, conversationId);
+  const { lastChangeSeq } = await prisma.conversation.findUniqueOrThrow({
+    where: { id: conversationId },
+    select: { lastChangeSeq: true },
+  });
+  const messages = await getMessages(userId, conversationId, { changedAfter, limit });
+  return { messages, lastChangeSeq };
+}
+
+/**
  * Cursor pagination by seq.
  *  - `before`: older history (scrolling up). Returns the newest `limit` messages below it.
  *  - `after`:  catch-up after reconnecting. Returns messages above it, oldest first.
- * Results are always returned in ascending seq order.
+ *  - `changedAfter`: catch-up of edits, deletes and reactions. Returns messages
+ *    whose change number is above it, in the order they changed.
+ * Results are in ascending seq order, except for `changedAfter`.
  */
 export async function getMessages(
   userId: string,
   conversationId: string,
-  opts: { before?: number; after?: number; limit: number },
+  opts: { before?: number; after?: number; changedAfter?: number; limit: number },
 ) {
   // Members only see messages from after they joined.
   const { joinedSeq } = await assertMember(userId, conversationId);
+  const visible = (list: Awaited<ReturnType<typeof page>>) => list.map((m) => forViewer(m, joinedSeq));
+  const page = (where: Prisma.MessageWhereInput, orderBy: Prisma.MessageOrderByWithRelationInput) =>
+    prisma.message.findMany({ where: { conversationId, ...where }, orderBy, take: opts.limit, include: messageInclude });
 
-  if (opts.after !== undefined) {
-    return prisma.message.findMany({
-      where: { conversationId, seq: { gt: Math.max(opts.after, joinedSeq) } },
-      orderBy: { seq: "asc" },
-      take: opts.limit,
-    });
+  if (opts.changedAfter !== undefined) {
+    return visible(await page({ changeSeq: { gt: opts.changedAfter }, seq: { gt: joinedSeq } }, { changeSeq: "asc" }));
   }
 
-  const page = await prisma.message.findMany({
-    where: { conversationId, seq: { gt: joinedSeq, ...(opts.before !== undefined && { lt: opts.before }) } },
-    orderBy: { seq: "desc" },
-    take: opts.limit,
-  });
-  return page.reverse();
+  if (opts.after !== undefined) {
+    return visible(await page({ seq: { gt: Math.max(opts.after, joinedSeq) } }, { seq: "asc" }));
+  }
+
+  const older = await page({ seq: { gt: joinedSeq, ...(opts.before !== undefined && { lt: opts.before }) } }, { seq: "desc" });
+  return visible(older.reverse());
 }

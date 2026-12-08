@@ -236,7 +236,7 @@ input, textarea { font: inherit; color: inherit; }
 .empty-state h2 { margin: 0; color: var(--ink); font-family: var(--font-display); font-weight: 650; font-size: 22px; letter-spacing: -0.02em; }
 .empty-state p { margin: 0; }
 
-.chat { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--paper); }
+.chat { position: relative; display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--paper); }
 .chat-header .title { font-size: 17px; }
 .subtitle { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subtitle.online { color: var(--online); }
@@ -304,7 +304,92 @@ input, textarea { font: inherit; color: inherit; }
   background: var(--surface); border: 1px dashed var(--line);
 }
 
+/* ---------- replies, reactions, edits ---------- */
+/* The bubble and its reactions stack up; the stack, not the bubble, sets the width. */
+.bubble-stack { position: relative; display: flex; flex-direction: column; align-items: flex-start; max-width: min(560px, 76%); min-width: 0; }
+.mine .bubble-stack { align-items: flex-end; }
+.bubble-stack .bubble { max-width: 100%; }
+.bubble:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+
+.quote {
+  display: flex; flex-direction: column; align-items: flex-start; width: 100%; min-width: 150px; margin: 2px 0 6px;
+  padding: 6px 10px 6px 11px; border: 0; border-left: 3px solid var(--signal); border-radius: 4px 12px 12px 4px;
+  background: color-mix(in srgb, currentColor 8%, transparent); color: inherit; font: inherit; text-align: left; cursor: pointer;
+  white-space: normal; transition: background 150ms;
+}
+.quote:hover { background: color-mix(in srgb, currentColor 13%, transparent); }
+.quote strong { font-family: var(--font-display); font-size: 12.5px; font-weight: 700; color: var(--signal-text); }
+.mine .quote strong { color: var(--signal); }
+.quote span { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; opacity: 0.8; }
+
+.bubble.deleted { background: transparent; color: var(--muted); border: 1px dashed var(--line); box-shadow: none; }
+.mine .bubble.deleted { color: var(--muted); }
+.mine .bubble.deleted .meta { color: var(--muted); }
+.deleted-text { font-style: italic; }
+.edited { font-style: italic; opacity: 0.85; }
+
+/* Tapping a quote brings you to the original, which flashes once. */
+.message-item.flash .bubble { animation: flash 1.6s var(--ease-out); }
+
+.reactions { display: flex; flex-wrap: wrap; gap: 4px; margin: -5px 10px 0; position: relative; z-index: 1; }
+.reaction {
+  display: inline-flex; align-items: center; gap: 3px; height: 26px; padding: 0 8px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 14px; line-height: 1;
+  box-shadow: 0 1px 2px rgb(26 29 51 / 0.08); transition: transform 160ms var(--ease-spring), border-color 150ms, background 150ms;
+}
+.reaction:hover { transform: scale(1.08); }
+.reaction:active { transform: scale(0.94); }
+.reaction.picked { border-color: var(--signal); background: color-mix(in srgb, var(--signal) 16%, var(--surface)); }
+.reaction-count { font-family: var(--font-display); font-size: 12px; font-weight: 700; color: var(--muted); }
+.reaction.picked .reaction-count { color: var(--signal-text); }
+
+/* The action bar sits beside the bubble, outside the row's flow, so showing it never moves anything. */
+.msg-actions {
+  position: absolute; top: 50%; left: 100%; margin-left: 8px; z-index: 2; display: flex; gap: 1px; padding: 3px;
+  border-radius: 999px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-pop);
+  opacity: 0; pointer-events: none; transform: translateY(-50%) scale(0.92);
+  transition: opacity 120ms, transform 180ms var(--ease-spring);
+}
+.mine .msg-actions { left: auto; right: 100%; margin: 0 8px 0 0; }
+.bubble-row:hover .msg-actions,
+.bubble-row:focus-within .msg-actions,
+.msg-actions.open { opacity: 1; pointer-events: auto; transform: translateY(-50%); }
+.msg-actions button {
+  width: 32px; height: 32px; border: 0; border-radius: 50%; display: grid; place-items: center;
+  background: transparent; color: var(--muted); transition: background 120ms, color 120ms, transform 160ms var(--ease-spring);
+}
+.msg-actions button:hover, .msg-actions button:focus-visible { background: var(--paper); color: var(--ink); outline: none; }
+.msg-actions button.danger:hover { color: var(--danger); }
+.reaction-picker { display: flex; gap: 1px; }
+.reaction-picker button { width: 36px; height: 36px; font-size: 21px; animation: pop 280ms var(--ease-spring) both; }
+.reaction-picker button:hover, .reaction-picker button:focus-visible { transform: scale(1.22); background: transparent; }
+.reaction-picker button.picked { background: color-mix(in srgb, var(--signal) 26%, transparent); }
+.msg-actions .confirm-delete {
+  width: auto; height: 32px; padding: 0 12px; border-radius: 999px; display: inline-flex; gap: 6px; align-items: center;
+  color: var(--danger); font-size: 13px; font-weight: 700; white-space: nowrap;
+}
+.msg-actions .confirm-delete:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+
+/* A short message about something that didn't work, above the composer. */
+.notice {
+  position: absolute; left: 50%; bottom: 86px; z-index: 3; max-width: calc(100% - 32px); padding: 10px 16px;
+  border-radius: 12px; background: var(--ink); color: var(--paper); font-size: 13.5px; box-shadow: var(--shadow-pop);
+  transform: translateX(-50%); animation: notice-in 280ms var(--ease-spring);
+}
+
 /* ---------- composer ---------- */
+/* The form keeps its own fade; the reply or edit banner sits just above it. */
+.composer-context {
+  display: flex; align-items: center; gap: 10px; margin: 6px max(12px, 5%) 0; padding: 6px 6px 6px 12px;
+  border-radius: 14px; border: 1px solid var(--line); border-left: 3px solid var(--signal); background: var(--surface);
+  animation: context-in 240ms var(--ease-out);
+}
+.composer-context.is-editing { border-left-color: var(--ink); }
+.composer-context-icon { display: grid; color: var(--signal-text); }
+.is-editing .composer-context-icon { color: var(--ink); }
+.composer-context-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.composer-context-text strong { font-family: var(--font-display); font-size: 13px; }
+.composer-context-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--muted); }
 .composer {
   display: flex; align-items: flex-end; gap: 8px; padding: 10px max(12px, 5%) 14px;
   background: linear-gradient(to top, var(--paper) 70%, transparent);
@@ -446,6 +531,9 @@ button.primary:disabled { opacity: 0.45; cursor: default; }
 @keyframes bounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.45; } 30% { transform: translateY(-3px); opacity: 1; } }
 @keyframes pulse { 50% { opacity: 0.3; } }
 @keyframes breathe { 50% { opacity: 0.45; } }
+@keyframes flash { 0%, 35% { box-shadow: 0 0 0 3px var(--signal); } 100% { box-shadow: 0 0 0 3px transparent; } }
+@keyframes notice-in { from { opacity: 0; transform: translate(-50%, 10px); } }
+@keyframes context-in { from { opacity: 0; transform: translateY(8px); } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -474,5 +562,10 @@ button.primary:disabled { opacity: 0.45; cursor: default; }
   .back { display: grid; }
   .messages { padding: 12px 12px 16px; }
   .composer { padding: 8px 10px 12px; }
-  .bubble { max-width: 84%; }
+  .composer-context { margin: 6px 10px 0; }
+  .bubble-stack { max-width: 84%; }
+  /* No room beside the bubble on a phone: the action bar goes above it. */
+  .msg-actions, .mine .msg-actions { top: auto; bottom: 100%; left: 0; right: auto; margin: 0 0 6px; transform: translateY(4px) scale(0.92); }
+  .mine .msg-actions { left: auto; right: 0; }
+  .bubble-row:hover .msg-actions, .bubble-row:focus-within .msg-actions, .msg-actions.open { transform: none; }
 }

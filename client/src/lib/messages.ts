@@ -2,6 +2,24 @@ import type { ChatMessage, Conversation, Member, Message, SystemMeta } from "./t
 import { INLINE_IMAGE_TYPES } from "./uploads";
 
 /**
+ * Applies a newer version of messages already in the list (an edit, a delete
+ * or a reaction), keeping the list as it is otherwise. Messages that aren't
+ * loaded are ignored: when they are loaded later, they come in their current
+ * state anyway.
+ */
+export function applyChanges(list: ChatMessage[], changed: Message[]): ChatMessage[] {
+  const byId = new Map(changed.map((m) => [m.id, m]));
+  let touched = false;
+  const next = list.map((m) => {
+    const update = m.status === "sent" ? byId.get(m.id) : undefined;
+    if (!update || update.changeSeq <= (m as Message).changeSeq) return m;
+    touched = true;
+    return { ...update, status: "sent" as const };
+  });
+  return touched ? next : list;
+}
+
+/**
  * Merges server messages into a conversation's list.
  *
  * - Stored messages are kept unique by id, so seeing one twice (live event and
@@ -10,6 +28,9 @@ import { INLINE_IMAGE_TYPES } from "./uploads";
  *   is how "sending..." turns into "sent".
  * - Stored messages are sorted by seq; pending ones stay at the bottom in the
  *   order they were written.
+ * - Of two copies of one message, the one with the higher changeSeq wins. A
+ *   page of history fetched before an edit can arrive after the edit event,
+ *   and must not bring the old text back.
  */
 export function mergeMessages(list: ChatMessage[], incoming: Message[]): ChatMessage[] {
   if (incoming.length === 0) return list;
@@ -18,8 +39,10 @@ export function mergeMessages(list: ChatMessage[], incoming: Message[]): ChatMes
   const acked = new Set<string>();
   for (const m of list) if (m.status === "sent") byId.set(m.id, m);
   for (const m of incoming) {
-    byId.set(m.id, { ...m, status: "sent" });
     acked.add(m.clientMsgId);
+    const held = byId.get(m.id);
+    if (held && held.changeSeq > m.changeSeq) continue;
+    byId.set(m.id, { ...m, status: "sent" });
   }
 
   const sent = [...byId.values()].sort((a, b) => a.seq - b.seq);
@@ -159,8 +182,15 @@ export function previewText(conversation: Conversation, myId: string): string {
   return text;
 }
 
-/** A one-line summary of a message's content, for the chat list. */
-export function messageText(message: { body: string; attachment?: { name: string; contentType: string } | null }) {
+export const DELETED_TEXT = "This message was deleted";
+
+/** A one-line summary of a message's content, for the chat list and quotes. */
+export function messageText(message: {
+  body: string;
+  attachment?: { name: string; contentType: string } | null;
+  deletedAt?: string | null;
+}) {
+  if (message.deletedAt) return `🚫 ${DELETED_TEXT}`;
   const a = message.attachment;
   if (!a) return message.body;
   // A photo's caption says more than "Photo"; a file is best known by its name.
@@ -183,12 +213,16 @@ export function otherMember(conversation: Conversation, myId: string): Member | 
  */
 export function mergeConversation(prev: Conversation | undefined, next: Conversation): Conversation {
   if (!prev) return next;
-  const newer = (prev.lastMessage?.seq ?? 0) > (next.lastMessage?.seq ?? 0) ? prev.lastMessage : next.lastMessage;
+  const a = prev.lastMessage;
+  const b = next.lastMessage;
+  // The later message; for the same message, its later version.
+  const newer = !a || !b ? (b ?? a) : a.seq !== b.seq ? (a.seq > b.seq ? a : b) : a.changeSeq > b.changeSeq ? a : b;
   return {
     ...next,
     lastSeq: Math.max(prev.lastSeq, next.lastSeq),
+    lastChangeSeq: Math.max(prev.lastChangeSeq, next.lastChangeSeq),
     lastMessage: newer,
-    updatedAt: newer === prev.lastMessage && prev.updatedAt > next.updatedAt ? prev.updatedAt : next.updatedAt,
+    updatedAt: newer === a && prev.updatedAt > next.updatedAt ? prev.updatedAt : next.updatedAt,
     members: next.members.map((m) => {
       const old = prev.members.find((p) => p.id === m.id);
       return old
@@ -200,4 +234,25 @@ export function mergeConversation(prev: Conversation | undefined, next: Conversa
         : m;
     }),
   };
+}
+
+/** Same rule as the server: the sender can change the text for 15 minutes. */
+export const EDIT_WINDOW_MS = 15 * 60_000;
+
+/** Whether you can still edit this message, judged by your clock. The server has the final say. */
+export function canEdit(message: ChatMessage, myId: string, now = Date.now()): message is Message & { status: "sent" } {
+  return (
+    message.status === "sent" &&
+    message.senderId === myId &&
+    message.kind === "TEXT" &&
+    !message.deletedAt &&
+    now - Date.parse(message.createdAt) < EDIT_WINDOW_MS
+  );
+}
+
+/** Reactions grouped by emoji, in the order each emoji was first used. */
+export function groupReactions(reactions: { userId: string; emoji: string }[]) {
+  const groups = new Map<string, string[]>();
+  for (const r of reactions) groups.set(r.emoji, [...(groups.get(r.emoji) ?? []), r.userId]);
+  return [...groups].map(([emoji, userIds]) => ({ emoji, userIds }));
 }
