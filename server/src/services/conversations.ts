@@ -102,6 +102,9 @@ function toSummary(m: MembershipWithConversation) {
       role: mm.role,
       lastDeliveredSeq: mm.lastDeliveredSeq,
       lastReadSeq: mm.lastReadSeq,
+      // Messages up to here were sent before they joined: they never saw them,
+      // so "seen by" must not count them for those messages.
+      joinedSeq: mm.joinedSeq,
     })),
   };
 }

@@ -13,6 +13,9 @@ A real-time messenger with direct and group chats. Messages arrive instantly, sh
 - Push notifications when the app is closed, opening the right chat on click
 - Runs as several server instances behind a load balancer (Redis)
 - Replies with quotes, emoji reactions, editing for 15 minutes and deleting for everyone
+- Search across all your chats, jumping to the message even if it is far back in the history
+- Voice notes with a waveform, seeking and playback speed
+- "Seen by" in groups, and message info showing who has read and received each message
 - Typing indicators and unread badges
 - Writing while offline: messages wait in an outbox and send on reconnect
 - Automatic catch-up on missed messages after reconnecting
@@ -33,6 +36,7 @@ A real-time messenger with direct and group chats. Messages arrive instantly, sh
 - **Several instances:** every event goes through Redis Pub/Sub, and each instance delivers it to the sockets it holds. Connections are counted in Redis, so presence is right whichever instance someone is connected to.
 - **Files:** the browser uploads straight to S3-compatible storage with a presigned URL; file bytes never pass through the server. Before a message refers to a file, the server checks the stored object's real size and type.
 - **Edits, deletes and reactions:** each change takes a number from a second per-conversation counter, so a device that was offline asks for "everything that changed after N", just as it asks for new messages.
+- **Search:** a Postgres trigram index makes "contains" searches fast, with the same access rules as reading a chat.
 - **Push:** people with no open connection get a Web Push notification, encrypted for their browser.
 
 The full design, with diagrams, is in **[docs/architecture.md](docs/architecture.md)**. The WebSocket and REST reference is in [docs/realtime-protocol.md](docs/realtime-protocol.md).
@@ -102,8 +106,8 @@ To try several instances, start a second server with `PORT=4001 bun run dev`; bo
 
 ## Tests
 
-- **Server** (61 tests): end-to-end tests against a real HTTP server, real WebSocket clients, Postgres, Redis and S3. They cover delivery, retry deduplication, ordering, receipts, access control, pagination, groups, replies, reactions, edits and deletes, presence, two instances talking through Redis, upload tampering, and push notifications.
-- **Client** (24 tests): unit tests for message merging, applying edits, gap detection, ticks, unread counts, system message and attachment text, and merging server snapshots.
-- **Browser** (5 tests): Playwright drives two or three real Chrome sessions through chatting, going offline and back, replies, reactions, edits and deletes, groups, presence, photos and files, and push notifications.
+- **Server** (66 tests): end-to-end tests against a real HTTP server, real WebSocket clients, Postgres, Redis and S3. They cover delivery, retry deduplication, ordering, receipts, access control, pagination, groups, replies, reactions, edits and deletes, search, voice notes, presence, two instances talking through Redis, upload tampering, and push notifications.
+- **Client** (29 tests): unit tests for message merging, applying edits, "seen by", search snippets, waveforms, gap detection, ticks, unread counts, system message and attachment text, and merging server snapshots.
+- **Browser** (6 tests): Playwright drives two or three real Chrome sessions through chatting, going offline and back, replies, reactions, edits and deletes, search, recording and playing voice notes with a fake microphone, "seen by", groups, presence, photos and files, and push notifications.
 
 

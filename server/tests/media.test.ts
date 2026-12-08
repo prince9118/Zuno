@@ -58,6 +58,28 @@ describe.skipIf(!storageEnabled)("images and files", () => {
     await Promise.all([a.close(), b.close()]);
   });
 
+  test("a voice note keeps its duration and waveform and streams inline", async () => {
+    const [alice, bob] = await Promise.all([t.register("alice"), t.register("bob")]);
+    const id = await t.openDirect(alice, bob);
+    const a = await t.connect(alice);
+    const sound = new Uint8Array(2048).fill(7); // the bytes don't matter to the server
+    const uploaded = await upload(alice, id, sound, "voice.webm", "audio/webm");
+
+    // Out-of-range waveform values are refused.
+    a.send({ ...sendMsg(id, ""), attachment: { ...uploaded, duration: 3.4, waveform: [40] } });
+    expect((await a.waitFor((e) => e.type === "error")).code).toBe("bad_event");
+
+    const attachment = { ...uploaded, duration: 3.4, waveform: [0, 12, 31, 8] };
+    a.send({ ...sendMsg(id, ""), attachment });
+    const { message } = await a.waitFor((e) => e.type === "message.ack");
+    expect(message.attachment).toMatchObject({ contentType: "audio/webm", duration: 3.4, waveform: [0, 12, 31, 8] });
+
+    const link = await t.json(bob, `/conversations/${id}/messages/${message.id}/attachment`);
+    const res = await fetch(link.url);
+    expect(res.headers.get("content-disposition")).toBeNull();
+    await a.close();
+  });
+
   test("non-image files download as attachments instead of opening in the browser", async () => {
     const [alice, bob] = await Promise.all([t.register("alice"), t.register("bob")]);
     const id = await t.openDirect(alice, bob);

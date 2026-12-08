@@ -6,6 +6,7 @@ import authRoutes from "./routes/auth";
 import conversationRoutes from "./routes/conversations";
 import uploadRoutes from "./routes/uploads";
 import pushRoutes from "./routes/push";
+import searchRoutes from "./routes/search";
 import userRoutes from "./routes/users";
 
 export function createApp(hub: Hub) {
@@ -21,6 +22,7 @@ export function createApp(hub: Hub) {
   app.use("/api/users", userRoutes);
   app.use("/api/conversations", conversationRoutes);
   app.use("/api/push", pushRoutes);
+  app.use("/api/search", searchRoutes);
   app.use("/api/uploads", uploadRoutes);
   app.use(errorHandler);
   return app;

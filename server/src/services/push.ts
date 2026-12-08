@@ -41,14 +41,22 @@ type NewMessage = {
 
 const PREVIEW_CHARS = 120;
 
+/** 75 → "1:15". */
+function clock(seconds: number) {
+  const s = Math.round(seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
 function preview(message: NewMessage) {
-  const attachment = message.attachment as { name: string; contentType: string } | null | undefined;
+  const attachment = message.attachment as { name: string; contentType: string; duration?: number } | null | undefined;
   // Same wording as the chat list: a photo shows its caption, a file its name.
   const text = !attachment
     ? message.body
     : attachment.contentType.startsWith("image/")
       ? `📷 ${message.body || "Photo"}`
-      : `📎 ${attachment.name}`;
+      : attachment.duration !== undefined
+        ? `🎤 Voice message (${clock(attachment.duration)})`
+        : `📎 ${attachment.name}`;
   return text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text;
 }
 

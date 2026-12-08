@@ -1,5 +1,5 @@
 import type { ChatMessage, Conversation, Member, Message, SystemMeta } from "./types";
-import { INLINE_IMAGE_TYPES } from "./uploads";
+import { INLINE_IMAGE_TYPES, isVoiceNote } from "./uploads";
 
 /**
  * Applies a newer version of messages already in the list (an edit, a delete
@@ -187,12 +187,13 @@ export const DELETED_TEXT = "This message was deleted";
 /** A one-line summary of a message's content, for the chat list and quotes. */
 export function messageText(message: {
   body: string;
-  attachment?: { name: string; contentType: string } | null;
+  attachment?: { name: string; contentType: string; duration?: number } | null;
   deletedAt?: string | null;
 }) {
   if (message.deletedAt) return `🚫 ${DELETED_TEXT}`;
   const a = message.attachment;
   if (!a) return message.body;
+  if (isVoiceNote(a)) return `🎤 Voice message (${formatDuration(a.duration!)})`;
   // A photo's caption says more than "Photo"; a file is best known by its name.
   if (INLINE_IMAGE_TYPES.has(a.contentType)) return `📷 ${message.body || "Photo"}`;
   return `📎 ${a.name}`;
@@ -255,4 +256,60 @@ export function groupReactions(reactions: { userId: string; emoji: string }[]) {
   const groups = new Map<string, string[]>();
   for (const r of reactions) groups.set(r.emoji, [...(groups.get(r.emoji) ?? []), r.userId]);
   return [...groups].map(([emoji, userIds]) => ({ emoji, userIds }));
+}
+
+/** 75.4 → "1:15". */
+export function formatDuration(seconds: number) {
+  const s = Math.max(0, Math.round(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/**
+ * Who has seen one of your messages, worked out from each member's read and
+ * delivered markers: a marker at or past the message's seq means they got that
+ * far. People who joined after the message never had it, so they are left out.
+ *
+ * There are no times: the server keeps one marker per member, not a receipt
+ * per message, which is what keeps receipts cheap in big groups.
+ */
+export function receiptsFor(conversation: Conversation, seq: number, myId: string) {
+  const read: Member[] = [];
+  const delivered: Member[] = [];
+  const waiting: Member[] = [];
+  for (const m of conversation.members) {
+    if (m.id === myId || m.joinedSeq >= seq) continue;
+    if (m.lastReadSeq >= seq) read.push(m);
+    else if (m.lastDeliveredSeq >= seq) delivered.push(m);
+    else waiting.push(m);
+  }
+  return { read, delivered, waiting };
+}
+
+/**
+ * The part of a long message around the first match, split so the match can
+ * be highlighted: "…the dinner at **8** tonight…".
+ */
+export function snippet(text: string, query: string, context = 32) {
+  const at = text.toLowerCase().indexOf(query.trim().toLowerCase());
+  if (at < 0) return { before: text.slice(0, context * 2), match: "", after: "" };
+  const end = at + query.trim().length;
+  const start = Math.max(0, at - context);
+  return {
+    before: (start > 0 ? "…" : "") + text.slice(start, at),
+    match: text.slice(at, end),
+    after: text.slice(end, end + context * 2) + (end + context * 2 < text.length ? "…" : ""),
+  };
+}
+
+/** Squeezes loudness samples into `bars` bars from 0 to 31, scaled so the loudest is 31. */
+export function toWaveform(levels: number[], bars = 48): number[] {
+  if (levels.length === 0) return [];
+  const out: number[] = [];
+  const size = levels.length / Math.min(bars, levels.length);
+  for (let i = 0; i < levels.length; i += size) {
+    const chunk = levels.slice(Math.floor(i), Math.max(Math.floor(i) + 1, Math.floor(i + size)));
+    out.push(Math.max(...chunk));
+  }
+  const peak = Math.max(...out) || 1;
+  return out.map((v) => Math.round((v / peak) * 31));
 }

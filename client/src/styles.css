@@ -219,6 +219,23 @@ input, textarea { font: inherit; color: inherit; }
 .list-empty { padding: 20px 12px; color: var(--muted); }
 .search { margin: 8px 16px; }
 
+/* ---------- search ---------- */
+.search-box {
+  display: flex; align-items: center; gap: 8px; margin: 4px 12px 8px; padding: 0 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--muted);
+  transition: border-color 150ms, box-shadow 150ms, background 150ms;
+}
+.search-box:focus-within { border-color: var(--ink); background: var(--surface); box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal) 35%, transparent); }
+.search-box input { flex: 1; min-width: 0; height: 40px; border: 0; background: none; outline: none; }
+.search-box input::-webkit-search-cancel-button { cursor: pointer; }
+.search-results { overflow-y: auto; flex: 1; animation: fade-in 160ms var(--ease-out); }
+.search-heading {
+  display: flex; align-items: center; gap: 8px; margin: 12px 20px 4px; font-family: var(--font-display);
+  font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted);
+}
+.search-results mark { background: color-mix(in srgb, var(--signal) 45%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+.search-spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--signal); animation: spin 700ms linear infinite; }
+
 /* ---------- typing dots ---------- */
 .typing-dots { display: inline-flex; gap: 3px; margin-left: 6px; vertical-align: middle; }
 .typing-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: bounce 1.1s ease-in-out infinite; }
@@ -370,6 +387,39 @@ input, textarea { font: inherit; color: inherit; }
 }
 .msg-actions .confirm-delete:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
 
+/* "Seen by Bob, Cat" under your latest message in a group. */
+.seen-by {
+  margin: 3px 6px 0; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px;
+  font-family: var(--font-display); animation: fade-in 300ms var(--ease-out);
+}
+.seen-by:hover { color: var(--ink); text-decoration: underline; }
+
+/* ---------- voice notes ---------- */
+.attachment-voice { position: relative; margin-bottom: 2px; }
+.voice-note { display: flex; align-items: center; gap: 10px; width: min(280px, 62vw); padding: 2px 0; }
+.voice-play {
+  flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%; display: grid; place-items: center;
+  background: var(--signal); color: var(--signal-ink); transition: transform 180ms var(--ease-spring), opacity 150ms;
+}
+.voice-play:active { transform: scale(0.9); }
+.voice-play:disabled { opacity: 0.5; }
+.voice-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.voice-wave { display: flex; align-items: center; gap: 2px; height: 30px; cursor: pointer; touch-action: none; outline: none; border-radius: 6px; }
+.voice-wave:focus-visible { box-shadow: 0 0 0 2px var(--signal); }
+.voice-wave span {
+  flex: 1; min-width: 2px; border-radius: 2px; background: currentColor; opacity: 0.32;
+  transition: opacity 120ms, background 120ms;
+}
+.voice-wave span.done { opacity: 1; background: var(--signal-text); }
+.mine .voice-wave span.done { background: var(--signal); }
+.voice-meta { display: flex; align-items: center; gap: 8px; font-family: var(--font-display); font-size: 11.5px; opacity: 0.75; font-variant-numeric: tabular-nums; }
+.voice-rate {
+  padding: 1px 7px; border: 0; border-radius: 999px; background: color-mix(in srgb, currentColor 14%, transparent);
+  color: inherit; font: inherit; font-weight: 700;
+}
+/* A voice note's time sits under the waveform, so the bubble's own time can share that line. */
+.bubble:has(.attachment-voice) .meta { margin-top: -16px; }
+
 /* A short message about something that didn't work, above the composer. */
 .notice {
   position: absolute; left: 50%; bottom: 86px; z-index: 3; max-width: calc(100% - 32px); padding: 10px 16px;
@@ -409,6 +459,17 @@ input, textarea { font: inherit; color: inherit; }
 .composer .send:not(:disabled):active { transform: scale(0.9) translateX(2px); }
 .composer .attach { background: transparent; color: var(--muted); }
 .composer .attach:hover { background: var(--surface); color: var(--ink); }
+
+.composer .send.mic { background: var(--ink); color: var(--paper); }
+.composer.recording .discard { color: var(--danger); }
+.recorder {
+  flex: 1; display: flex; align-items: center; gap: 10px; height: 46px; padding: 0 16px; border-radius: 22px;
+  border: 1px solid var(--line); background: var(--surface); animation: fade-in 160ms var(--ease-out);
+}
+.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); animation: pulse 1.2s ease-in-out infinite; flex: none; }
+.rec-time { font-family: var(--font-display); font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; min-width: 36px; }
+.rec-levels { flex: 1; display: flex; align-items: center; justify-content: flex-end; gap: 2px; height: 26px; overflow: hidden; }
+.rec-levels span { width: 3px; flex: none; border-radius: 2px; background: var(--ink); opacity: 0.7; transition: height 80ms linear; }
 
 /* ---------- photos and files ---------- */
 .attachment-image {
@@ -508,6 +569,14 @@ button.primary:disabled { opacity: 0.45; cursor: default; }
 .info-hero h3 { margin: 0; font-family: var(--font-display); font-size: 22px; letter-spacing: -0.02em; }
 .rename { display: flex; gap: 8px; width: 100%; }
 .rename input { flex: 1; text-align: center; font-family: var(--font-display); font-weight: 650; font-size: 18px; }
+.info-preview { padding: 20px 16px; border-bottom: 1px solid var(--line); background: var(--paper); }
+.info-preview .bubble-row { justify-content: flex-end; }
+.info-preview .bubble { max-width: 100%; }
+.receipt-group { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+.receipt-group h4 { display: flex; align-items: center; gap: 8px; margin: 16px 20px 4px; font-family: var(--font-display); font-size: 14px; }
+.receipt-group h4 .ticks { color: var(--muted); }
+.receipt-group h4 .tick-read { color: var(--signal-text); }
+.info-note { margin: 16px 20px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
 .info-action {
   border: 0; background: none; text-align: left; padding: 15px 20px; color: var(--ink); font-weight: 700;
   border-bottom: 1px solid var(--line); transition: background 120ms;

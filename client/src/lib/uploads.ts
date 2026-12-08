@@ -8,6 +8,10 @@ export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 export const isInlineImage = (contentType: string) => INLINE_IMAGE_TYPES.has(contentType);
 
+/** A recorded voice note, as opposed to an audio file someone attached. */
+export const isVoiceNote = (a: { contentType: string; duration?: number }) =>
+  a.contentType.startsWith("audio/") && a.duration !== undefined;
+
 /** Checked before uploading, so the user hears about it immediately. The server checks again. */
 export function checkFile(file: File): string | null {
   const type = file.type || "application/octet-stream";
@@ -40,7 +44,8 @@ export async function imageSize(file: File): Promise<{ width: number; height: nu
 export async function uploadFile(
   conversationId: string,
   file: File,
-  dimensions: { width: number; height: number } | undefined,
+  /** Width and height of a photo, or duration and waveform of a voice note. */
+  details: Pick<Attachment, "width" | "height" | "duration" | "waveform">,
   onProgress: (fraction: number) => void,
 ): Promise<Attachment> {
   const contentType = file.type || "application/octet-stream";
@@ -56,7 +61,7 @@ export async function uploadFile(
     xhr.send(file);
   });
 
-  return { key, name: file.name, contentType, size: file.size, ...dimensions };
+  return { key, name: file.name, contentType, size: file.size, ...details };
 }
 
 // ---- download links --------------------------------------------------------

@@ -21,6 +21,13 @@ import { assertMember } from "./conversations";
 
 /** Shown inline in the chat. Everything else is offered as a download. */
 export const INLINE_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+/**
+ * Audio a browser can play. Served inline, like photos, so a voice note can
+ * stream into an <audio> element. None of these can run code when opened.
+ */
+export const INLINE_AUDIO_TYPES = new Set(["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"]);
+/** Voice notes are recorded for at most this long. */
+export const MAX_VOICE_SECONDS = 5 * 60;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
@@ -31,6 +38,12 @@ export const attachmentSchema = z.object({
   size: z.number().int().positive(),
   width: z.number().int().positive().max(20_000).optional(),
   height: z.number().int().positive().max(20_000).optional(),
+  // Voice notes. Measured by the recording browser: recorded WebM files often
+  // have no duration in their header, so players can't tell how long they are.
+  duration: z.number().positive().max(MAX_VOICE_SECONDS + 5).optional(),
+  // Loudness over time, for drawing the note without downloading it: up to 64
+  // bars, each 0 to 31.
+  waveform: z.array(z.number().int().min(0).max(31)).max(64).optional(),
 });
 export type Attachment = z.infer<typeof attachmentSchema>;
 
@@ -96,6 +109,6 @@ export async function attachmentDownload(userId: string, conversationId: string,
   if (!attachment) throw notFound("Attachment");
   return storage.downloadUrl(attachment.key, {
     fileName: attachment.name,
-    inline: INLINE_IMAGE_TYPES.has(attachment.contentType),
+    inline: INLINE_IMAGE_TYPES.has(attachment.contentType) || INLINE_AUDIO_TYPES.has(attachment.contentType),
   });
 }

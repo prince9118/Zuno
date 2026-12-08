@@ -113,6 +113,11 @@ export const api = {
       ...(emoji && { body: JSON.stringify({ emoji }) }),
     }),
 
+  searchMessages: (q: string, conversationId?: string) => {
+    const params = new URLSearchParams({ q, ...(conversationId && { conversationId }) });
+    return request<{ messages: Message[] }>(`/search/messages?${params}`);
+  },
+
   messages: (id: string, opts: { before?: number; after?: number; changedAfter?: number; limit?: number } = {}) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(opts)) if (v !== undefined) params.set(k, String(v));

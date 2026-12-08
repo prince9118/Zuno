@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ChatMessage } from "../lib/types";
 import { DownloadIcon, FileIcon } from "./Icons";
-import { attachmentUrl, formatBytes, isInlineImage, localPreviews } from "../lib/uploads";
+import { attachmentUrl, formatBytes, isInlineImage, isVoiceNote, localPreviews } from "../lib/uploads";
+import { VoiceNote } from "./VoiceNote";
 
 const MAX_W = 280;
 const MAX_H = 320;
@@ -35,6 +36,15 @@ export function AttachmentView({ message }: { message: ChatMessage }) {
   if (!info) return null;
   const uploading = message.status !== "sent" && message.uploading;
   const progress = message.status !== "sent" ? message.progress ?? 0 : 1;
+
+  if (isVoiceNote(info)) {
+    return (
+      <div className="attachment-voice">
+        <VoiceNote src={url ?? local ?? null} duration={info.duration!} waveform={info.waveform} />
+        {uploading && <Progress value={progress} />}
+      </div>
+    );
+  }
 
   if (isInlineImage(info.contentType)) {
     const box = boxFor(info.width, info.height);

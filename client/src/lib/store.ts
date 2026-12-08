@@ -23,6 +23,11 @@ type State = {
   typing: Record<string, Record<string, number>>;
   /** A short message for the user, such as why an edit was refused. */
   notice: string | null;
+  /**
+   * A message to scroll to and flash, from a search result. `at` changes on
+   * every request, so picking the same result twice works.
+   */
+  highlight: { conversationId: string; messageId: string; at: number } | null;
 
   restoreSession: () => Promise<void>;
   authenticate: (mode: "login" | "register", data: { email: string; password: string; name?: string }) => Promise<void>;
@@ -43,7 +48,11 @@ type State = {
   react: (message: Message, emoji: string | null) => Promise<void>;
   showNotice: (text: string) => void;
   /** Uploads a file, then sends it as a message with an optional caption. */
-  sendFile: (conversationId: string, file: File, caption?: string) => Promise<void>;
+  sendFile: (conversationId: string, file: File, caption?: string, details?: VoiceDetails) => Promise<void>;
+  /** Sends a recorded voice note. */
+  sendVoice: (conversationId: string, recording: { blob: Blob; duration: number; waveform: number[] }) => Promise<void>;
+  /** Opens a chat at a message, loading older history until it is there. */
+  showMessage: (conversationId: string, messageId: string, seq: number) => Promise<void>;
   retry: (clientMsgId: string) => void;
   notifyTyping: (conversationId: string) => void;
   markRead: (conversationId: string) => void;
@@ -65,6 +74,8 @@ const lastTypingSent: Record<string, number> = {};
  */
 const changeCursor = new Map<string, number>();
 const NOTICE_MS = 4_000;
+
+type VoiceDetails = { duration: number; waveform: number[] };
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 /** Files of messages still sending, kept so a failed upload can be retried. */
 const pendingFiles = new Map<string, File>();
@@ -79,6 +90,7 @@ export const useChat = create<State>()((set, get) => ({
   activeId: null,
   typing: {},
   notice: null,
+  highlight: null,
 
   async restoreSession() {
     const token = localStorage.getItem(TOKEN_KEY);
@@ -112,7 +124,7 @@ export const useChat = create<State>()((set, get) => ({
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
     changeCursor.clear();
-    set({ me: null, conversations: {}, messages: {}, hasOlder: {}, activeId: null, typing: {}, notice: null, status: "offline" });
+    set({ me: null, conversations: {}, messages: {}, hasOlder: {}, activeId: null, typing: {}, notice: null, highlight: null, status: "offline" });
   },
 
   async openConversation(id) {
@@ -214,13 +226,14 @@ export const useChat = create<State>()((set, get) => ({
     noticeTimer = setTimeout(() => set({ notice: null }), NOTICE_MS);
   },
 
-  async sendFile(conversationId, file, caption = "") {
+  async sendFile(conversationId, file, caption = "", details) {
     const me = get().me!;
     const problem = checkFile(file);
     const dimensions = await imageSize(file);
     const clientMsgId = crypto.randomUUID();
     const contentType = file.type || "application/octet-stream";
-    if (dimensions) localPreviews.set(clientMsgId, URL.createObjectURL(file));
+    // Photos and voice notes show (or play) from the local copy while they upload.
+    if (dimensions || details) localPreviews.set(clientMsgId, URL.createObjectURL(file));
     const message: ChatMessage = {
       status: problem ? "failed" : "pending",
       error: problem ?? undefined,
@@ -229,12 +242,33 @@ export const useChat = create<State>()((set, get) => ({
       clientMsgId,
       body: caption,
       createdAt: new Date().toISOString(),
-      file: { name: file.name, contentType, size: file.size, ...dimensions },
+      file: { name: file.name, contentType, size: file.size, ...dimensions, ...details },
     };
     set((s) => ({ messages: { ...s.messages, [conversationId]: [...(s.messages[conversationId] ?? []), message] } }));
     if (problem) return;
     pendingFiles.set(clientMsgId, file);
     await uploadAndSend(clientMsgId);
+  },
+
+  async sendVoice(conversationId, { blob, duration, waveform }) {
+    // The server accepts a plain content type: "audio/webm;codecs=opus" → "audio/webm".
+    const type = blob.type.split(";")[0] || "audio/webm";
+    const extension = type === "audio/mp4" ? "m4a" : type.split("/")[1];
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    const file = new File([blob], `voice-${stamp}.${extension}`, { type });
+    await get().sendFile(conversationId, file, "", { duration, waveform });
+  },
+
+  async showMessage(conversationId, messageId, seq) {
+    await get().openConversation(conversationId);
+    // Page back until the message is loaded. Search finds recent messages
+    // first, so this is usually one page or none.
+    for (;;) {
+      const lowest = lowestSeq(get().messages[conversationId] ?? []);
+      if (lowest === undefined || lowest <= seq || !get().hasOlder[conversationId]) break;
+      await get().loadOlder(conversationId);
+    }
+    set({ highlight: { conversationId, messageId, at: Date.now() } });
   },
 
   retry(clientMsgId) {
@@ -607,12 +641,15 @@ async function uploadAndSend(clientMsgId: string) {
   const message = findMessage(clientMsgId);
   if (!file || !message || message.status === "sent") return;
   const f = message.file;
-  const dimensions = f?.width && f?.height ? { width: f.width, height: f.height } : undefined;
+  const details = {
+    ...(f?.width && f?.height && { width: f.width, height: f.height }),
+    ...(f?.duration !== undefined && { duration: f.duration, waveform: f.waveform }),
+  };
   updateMessage(clientMsgId, { status: "pending", error: undefined, attachment: undefined, uploading: true, progress: 0 });
 
   let attachment: Attachment;
   try {
-    attachment = await uploadFile(message.conversationId, file, dimensions, (progress) =>
+    attachment = await uploadFile(message.conversationId, file, details, (progress) =>
       updateMessage(clientMsgId, { status: "pending", uploading: true, progress }),
     );
   } catch (err) {

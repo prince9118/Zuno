@@ -125,6 +125,12 @@ model Message {
   @@unique([senderId, clientMsgId])
   // For catch-up of changes: "changed after N" in one conversation.
   @@index([conversationId, changeSeq])
+  // For message search. A normal index can't help with "contains", because
+  // the text can be anywhere in the body. A trigram index stores every
+  // three-letter piece of each body, so Postgres can find candidates for
+  // ILIKE '%word%' without reading every message. Needs the pg_trgm
+  // extension, which the migration creates.
+  @@index([body(ops: raw("gin_trgm_ops"))], type: Gin, map: "Message_body_trgm_idx")
 }
 
 // One person's reaction to one message. One each, like a sticker you can swap:

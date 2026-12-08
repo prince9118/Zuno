@@ -5,20 +5,36 @@ import {
   DELETED_TEXT,
   groupReactions,
   isSystem,
+  formatDuration,
   messageText,
   otherMember,
   receiptFloor,
+  receiptsFor,
   systemText,
   tickAt,
   type Tick,
 } from "../lib/messages";
 import { useChat } from "../lib/store";
-import type { ChatMessage, Message, Quoted } from "../lib/types";
+import type { ChatMessage, Conversation, Message, Quoted } from "../lib/types";
+import { canRecord, recordingError, startRecording, type Recorder } from "../lib/voice";
 import { AttachmentView } from "./AttachmentView";
 import { Avatar } from "./Avatar";
 import { formatClock, formatDay, formatLastSeen } from "./format";
 import { GroupInfo } from "./GroupInfo";
-import { AttachIcon, BackIcon, CheckIcon, CloseIcon, EditIcon, ReplyIcon, SendIcon, SmileIcon, TrashIcon } from "./Icons";
+import {
+  AttachIcon,
+  BackIcon,
+  CheckIcon,
+  CloseIcon,
+  EditIcon,
+  InfoIcon,
+  MicIcon,
+  ReplyIcon,
+  SendIcon,
+  SmileIcon,
+  TrashIcon,
+} from "./Icons";
+import { MessageInfo } from "./MessageInfo";
 import { Ticks } from "./Ticks";
 import { TypingDots } from "./TypingDots";
 
@@ -53,14 +69,31 @@ function layoutFor(messages: ChatMessage[]): Layout[] {
   });
 }
 
+/** "Seen by Bob, Cat and 2 others", or "Seen by everyone"; null until someone has read it. */
+function seenByText(conversation: Conversation, seq: number, myId: string) {
+  const { read, delivered, waiting } = receiptsFor(conversation, seq, myId);
+  if (read.length === 0) return null;
+  if (delivered.length + waiting.length === 0) return "Seen by everyone";
+  const names = read.map((m) => (m.name || m.email).split(" ")[0]);
+  return names.length <= 3
+    ? `Seen by ${names.join(", ")}`
+    : `Seen by ${names.slice(0, 2).join(", ")} and ${names.length - 2} others`;
+}
+
 /** What a quote shows: who wrote the original and a one-line summary of it. */
 type Quote = { id: string; name: string; text: string };
 
-/** Scrolls to a message and flashes it, for a tap on a quote. */
-function jumpTo(messageId: string) {
+/**
+ * Scrolls to a message and flashes it: smoothly for a tap on a quote, at once
+ * for a search result. A search result may have just loaded older history,
+ * and while a smooth scroll is still starting near the bottom, the chat would
+ * take that as "following new messages" and snap back down.
+ */
+function jumpTo(messageId: string, smooth = true) {
   const el = document.getElementById(`msg-${messageId}`);
   if (!el) return;
-  el.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  el.scrollIntoView({ block: "center", behavior: smooth && !reduced ? "smooth" : "auto" });
   el.classList.remove("flash");
   void el.offsetWidth; // restart the animation if it is already running
   el.classList.add("flash");
@@ -72,14 +105,24 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   const messages = useChat((s) => s.messages[conversationId] ?? EMPTY);
   const hasOlder = useChat((s) => s.hasOlder[conversationId] ?? false);
   const notice = useChat((s) => s.notice);
+  const highlight = useChat((s) => s.highlight);
   const { loadOlder, retry } = useChat.getState();
 
   const scroller = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const restoreFrom = useRef<number | null>(null);
   const loadingOlder = useRef(false);
+  // One side panel at a time: group info, or one message's info.
   const [showInfo, setShowInfo] = useState(false);
-  const toggleInfo = useCallback(() => setShowInfo((v) => !v), []);
+  const [infoFor, setInfoFor] = useState<string | null>(null);
+  const toggleInfo = useCallback(() => {
+    setInfoFor(null);
+    setShowInfo((v) => !v);
+  }, []);
+  const openMessageInfo = useCallback((m: Message) => {
+    setShowInfo(false);
+    setInfoFor(m.id);
+  }, []);
 
   // Replying to one message, or editing one: at most one at a time.
   const [replyTo, setReplyTo] = useState<Message | null>(null);
@@ -183,11 +226,40 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
     }
   }, [messages, me.id, startEdit]);
 
-  // A chat switch drops any reply or edit in progress.
-  useEffect(() => cancelContext, [conversationId, cancelContext]);
+  // A chat switch drops any reply or edit in progress, and the message panel.
+  useEffect(() => {
+    setInfoFor(null);
+    return cancelContext;
+  }, [conversationId, cancelContext]);
+
+  // A search result was picked: the store has loaded it, so scroll to it.
+  // In a layout effect, right after React updates the page and before the
+  // browser handles pending scroll events: the jump to the bottom from loading
+  // the chat is still queued as a scroll event, and if it were handled first it
+  // would mark the view as "following new messages" again and pull it down.
+  useLayoutEffect(() => {
+    if (highlight?.conversationId !== conversationId) return;
+    stickToBottom.current = false;
+    jumpTo(highlight.messageId, false);
+  }, [highlight, conversationId]);
 
   if (!conversation) return null;
   const isGroup = conversation.type === "GROUP";
+  // "Seen by" goes under your latest message in a group (a DM has ticks for that).
+  let lastMine = -1;
+  if (isGroup) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.senderId === me.id && m.status === "sent" && m.kind === "TEXT" && !m.deletedAt) {
+        lastMine = i;
+        break;
+      }
+    }
+  }
+  const lastMineMessage = lastMine >= 0 ? messages[lastMine] : null;
+  const seenBy =
+    lastMineMessage?.status === "sent" ? seenByText(conversation, lastMineMessage.seq, me.id) : null;
+  const infoMessage = infoFor ? loadedById.get(infoFor) : undefined;
   const replyQuote = replyTo ? { id: replyTo.id, name: nameOf(replyTo.senderId), text: messageText(replyTo) } : null;
 
   return (
@@ -217,10 +289,12 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
                 quoteId={quote?.id ?? null}
                 quoteName={quote?.name ?? null}
                 quoteText={quote?.text ?? null}
+                seenBy={i === lastMine ? seenBy : null}
                 nameOf={nameOf}
                 onRetry={retry}
                 onReply={startReply}
                 onEdit={startEdit}
+                onInfo={openMessageInfo}
               />
             );
           })}
@@ -243,6 +317,9 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
         />
       </main>
       {showInfo && isGroup && <GroupInfo conversation={conversation} onClose={() => setShowInfo(false)} />}
+      {infoMessage ? (
+        <MessageInfo conversation={conversation} message={infoMessage} myId={me.id} onClose={() => setInfoFor(null)} />
+      ) : null}
     </div>
   );
 }
@@ -313,10 +390,12 @@ type RowProps = {
   quoteId: string | null;
   quoteName: string | null;
   quoteText: string | null;
+  seenBy: string | null;
   nameOf: (userId: string) => string;
   onRetry: (clientMsgId: string) => void;
   onReply: (message: Message) => void;
   onEdit: (message: Message) => void;
+  onInfo: (message: Message) => void;
 };
 
 /**
@@ -338,10 +417,12 @@ const MessageRow = memo(function MessageRow({
   quoteId,
   quoteName,
   quoteText,
+  seenBy,
   nameOf,
   onRetry,
   onReply,
   onEdit,
+  onInfo,
 }: RowProps) {
   const sent = m.status === "sent" ? m : null;
   const deleted = Boolean(sent?.deletedAt);
@@ -385,8 +466,15 @@ const MessageRow = memo(function MessageRow({
               ) : null}
             </div>
             {sent && sent.reactions.length > 0 ? <Reactions message={sent} myId={myId} nameOf={nameOf} /> : null}
+            {seenBy !== null && sent ? (
+              <button type="button" className="seen-by" onClick={() => onInfo(sent)}>
+                {seenBy}
+              </button>
+            ) : null}
             {/* Inside the stack, so it can sit right next to the bubble without taking room in the row. */}
-            {actionable ? <MessageActions message={sent} mine={mine} myId={myId} onReply={onReply} onEdit={onEdit} /> : null}
+            {actionable ? (
+              <MessageActions message={sent} mine={mine} myId={myId} onReply={onReply} onEdit={onEdit} onInfo={onInfo} />
+            ) : null}
           </div>
         </div>
       )}
@@ -432,12 +520,14 @@ function MessageActions({
   myId,
   onReply,
   onEdit,
+  onInfo,
 }: {
   message: Message & { status: "sent" };
   mine: boolean;
   myId: string;
   onReply: (m: Message) => void;
   onEdit: (m: Message) => void;
+  onInfo: (m: Message) => void;
 }) {
   const { react, deleteMessage, showNotice } = useChat.getState();
   const [picking, setPicking] = useState(false);
@@ -502,6 +592,11 @@ function MessageActions({
             </button>
           ) : null}
           {mine ? (
+            <button type="button" title="Message info" aria-label="Info" onClick={() => onInfo(message)}>
+              <InfoIcon size={18} />
+            </button>
+          ) : null}
+          {mine ? (
             <button type="button" title="Delete" aria-label="Delete" className="danger" onClick={() => setConfirming(true)}>
               <TrashIcon size={18} />
             </button>
@@ -529,10 +624,68 @@ function Composer({
   onEditLast: () => void;
   onSent: () => void;
 }) {
-  const { sendMessage, sendFile, notifyTyping, editMessage } = useChat.getState();
+  const { sendMessage, sendFile, sendVoice, notifyTyping, editMessage, showNotice } = useChat.getState();
   const [text, setText] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+
+  // ---- voice notes: tap the mic, speak, tap send (or the bin to discard) ----
+  const recorder = useRef<Recorder | null>(null);
+  const starting = useRef(false);
+  const [recordingSince, setRecordingSince] = useState<number | null>(null);
+  const [levels, setLevels] = useState<number[]>([]);
+  const [now, setNow] = useState(0);
+
+  async function startVoice() {
+    if (starting.current || recorder.current) return;
+    if (!canRecord()) return showNotice("Recording isn't supported in this browser.");
+    starting.current = true;
+    try {
+      recorder.current = await startRecording(
+        (level) => setLevels((l) => [...l.slice(-31), level]),
+        () => void finishVoice(), // reached the 5-minute limit: send what there is
+      );
+      setLevels([]);
+      setNow(Date.now());
+      setRecordingSince(Date.now());
+    } catch (err) {
+      showNotice(recordingError(err));
+    } finally {
+      starting.current = false;
+    }
+  }
+
+  async function finishVoice() {
+    const rec = recorder.current;
+    if (!rec) return;
+    recorder.current = null;
+    setRecordingSince(null);
+    const recording = await rec.stop();
+    if (recording.duration < 0.7) return showNotice("Too short to send. Tap the mic, speak, then tap send.");
+    onSent();
+    await sendVoice(conversationId, recording);
+  }
+
+  const cancelVoice = useCallback(() => {
+    recorder.current?.cancel();
+    recorder.current = null;
+    setRecordingSince(null);
+  }, []);
+
+  // The timer, and Escape to discard, while recording.
+  useEffect(() => {
+    if (recordingSince === null) return;
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && cancelVoice();
+    window.addEventListener("keydown", onKey);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [recordingSince, cancelVoice]);
+
+  // Switching chats, or leaving, throws away a recording in progress.
+  useEffect(() => cancelVoice, [conversationId, cancelVoice]);
 
   // Starting an edit puts the message's text in the box; finishing or
   // cancelling brings back whatever you were typing before. Done while
@@ -599,6 +752,36 @@ function Composer({
 
   const canSubmit = editing ? Boolean(text.trim() || editing.attachment) : Boolean(text.trim());
 
+  if (recordingSince !== null) {
+    return (
+      <div className="composer-area">
+        <form
+          className="composer recording"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void finishVoice();
+          }}
+        >
+          <button type="button" className="attach discard" title="Discard (Esc)" aria-label="Discard recording" onClick={cancelVoice}>
+            <TrashIcon size={22} />
+          </button>
+          <div className="recorder" role="status" aria-label="Recording voice message">
+            <span className="rec-dot" aria-hidden="true" />
+            <span className="rec-time">{formatDuration((now - recordingSince) / 1000)}</span>
+            <div className="rec-levels" aria-hidden="true">
+              {levels.map((level, i) => (
+                <span key={i} style={{ height: `${Math.max(10, level * 100)}%` }} />
+              ))}
+            </div>
+          </div>
+          <button type="submit" className="send" title="Send voice message" autoFocus>
+            <SendIcon size={22} />
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="composer-area">
       {editing || replyQuote ? (
@@ -651,9 +834,16 @@ function Composer({
             if (e.target.value && !editing) notifyTyping(conversationId);
           }}
         />
-        <button type="submit" className="send" disabled={!canSubmit} title={editing ? "Save" : "Send"}>
-          {editing ? <CheckIcon size={22} /> : <SendIcon size={22} />}
-        </button>
+        {/* With nothing typed, the send button becomes the mic. */}
+        {!editing && !text.trim() && canRecord() ? (
+          <button type="button" className="send mic" title="Record voice message" onClick={() => void startVoice()}>
+            <MicIcon size={22} />
+          </button>
+        ) : (
+          <button type="submit" className="send" disabled={!canSubmit} title={editing ? "Save" : "Send"}>
+            {editing ? <CheckIcon size={22} /> : <SendIcon size={22} />}
+          </button>
+        )}
       </form>
     </div>
   );

@@ -198,6 +198,7 @@ What each design choice is for:
 - **`Message.kind` and `meta`**: group changes ("Alice added Bob") are stored as `SYSTEM` messages in the same seq timeline as normal messages (see [9.2](#92-changes-are-messages)).
 - **`User.lastSeenAt`** is written when a user's last connection closes (see [8](#8-presence-and-last-seen)).
 - **`Message.attachment`** describes a photo or file in object storage: its key, name, type, size and, for photos, width and height. The bytes are never in the database (see [11](#11-photos-and-files)).
+- **Message search** uses a trigram index on `Message.body` (`pg_trgm`, GIN). A B-tree index can't help with `ILIKE '%word%'`, because the word can be anywhere in the text. A trigram index stores every three-letter piece of each body, so Postgres can narrow the candidates to messages containing all the pieces of the search before checking them. Search ([search.ts](../server/src/services/search.ts)) follows the same rules as reading a chat: your conversations only, messages after your `joinedSeq` only, never deleted or system messages. Prisma's `contains` doesn't escape `%` and `_`, so the server does it; otherwise "50%" would also match "50 percent". Picking a result opens the chat and pages back through history until the message is loaded, then scrolls to it.
 - **`PushSubscription`** is one browser that accepted notifications. The endpoint is unique, so a browser belongs to one user at a time (see [12](#12-push-notifications)).
 
 ## 5. Life of a message
@@ -417,6 +418,12 @@ After a change, the server sends members:
 
 A removed member gets `conversation.removed` instead, and their client drops the chat. If they were offline, the chat-list refresh on reconnect no longer includes it and the client drops it then. New groups reach other members as a `message.new` for a conversation the client does not know yet, which it then fetches. That is the same path as a stranger's first DM.
 
+### 9.4 Seen by
+
+Under your latest message in a group, "Seen by Bob, Cat" names who has read it, and "Message info" lists who has read it, who has received it and who hasn't yet. It needs no new data: it is worked out on the client from the markers every member already has ([4](#4-data-model)). Someone has read message *n* when their `lastReadSeq ≥ n`. The member list now includes `joinedSeq`, so people who joined after a message are left out: they never had it.
+
+It shows **who**, not **when**. A time per person per message would need a receipt row for each recipient of each message, which is what the markers avoid: in a 100-person group, one message would be 99 rows and every "read" would update many of them. A marker's own timestamp can't stand in for it either, since it records when the marker last moved, not when it passed a particular message. Showing a wrong time would be worse than showing none.
+
 ## 10. Running several server instances
 
 One process can hold tens of thousands of sockets, but a real deployment runs several: for more capacity, and so a restart or crash doesn't disconnect everyone. Behind a load balancer, Alice may be connected to instance 1 and Bob to instance 2, so instance 1 cannot hand Alice's message to Bob's socket itself.
@@ -485,6 +492,13 @@ Design points ([services/uploads.ts](../server/src/services/uploads.ts)):
 - **Only images are shown inline.** JPEG, PNG, GIF and WebP up to 10 MB are displayed; anything else (up to 25 MB) is served with `Content-Disposition: attachment`. An uploaded HTML file must never be opened as a page on a domain the user trusts.
 - **No layout jumps.** The client sends a photo's width and height with the message, so every device reserves the right space before the image loads.
 - **Uploads fit the existing guarantees.** A file message is a pending message like any other, with the same `clientMsgId`. While the file uploads, the outbox does not send it. If the upload fails, the bubble offers a retry, which uploads again and then sends with the same `clientMsgId`, so a retry still can't create a duplicate.
+
+**Voice notes** use the same path. The browser records with `MediaRecorder` (Opus in WebM in Chrome and Firefox, AAC in MP4 in Safari) and samples the loudness with a Web Audio `AnalyserNode` while recording ([voice.ts](../client/src/lib/voice.ts)). The note is uploaded like any file, and its attachment carries two more fields:
+
+- `duration`, measured by the recording browser. Chrome writes WebM recordings without a duration in the file, so a player would show `Infinity` and couldn't draw progress.
+- `waveform`, up to 64 loudness values from 0 to 31, so every device can draw the note before downloading it.
+
+The server validates both and serves the common audio types inline, so they stream into an `<audio>` element; like images, they can't run code. Push notifications and the chat list show "🎤 Voice message (0:12)".
 
 Locally, [SeaweedFS](https://github.com/seaweedfs/seaweedfs) provides the S3 API in Docker. In production any S3-compatible service works (AWS S3, Cloudflare R2, MinIO). The server uses Bun's built-in S3 client. It signs URLs with the public endpoint (`S3_PUBLIC_ENDPOINT`, what browsers can reach) and inspects objects through the internal one (`S3_ENDPOINT`), because in Docker these differ.
 
@@ -604,4 +618,4 @@ Known gaps:
 
 Planned next: **end-to-end encryption** with the Signal protocol through `libsignal`, never hand-written crypto. It changes most of the design: the server would store only ciphertext, so it could no longer check what is sent, build notification previews or search messages, and every device would need its own keys. It is a separate project rather than a feature.
 
-Done: replies, reactions, edits and deletes ([7.5](#75-changes-to-existing-messages)), presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)), several server instances ([10](#10-running-several-server-instances)), photos and files ([11](#11-photos-and-files)), push notifications ([12](#12-push-notifications)).
+Done: message search ([4](#4-data-model)), voice notes ([11](#11-photos-and-files)), "seen by" ([9.4](#94-seen-by)), replies, reactions, edits and deletes ([7.5](#75-changes-to-existing-messages)), presence and last seen ([8](#8-presence-and-last-seen)), group chats ([9](#9-group-chats)), several server instances ([10](#10-running-several-server-instances)), photos and files ([11](#11-photos-and-files)), push notifications ([12](#12-push-notifications)).

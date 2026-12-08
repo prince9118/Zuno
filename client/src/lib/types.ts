@@ -9,6 +9,8 @@ export type Member = User & {
   role: "MEMBER" | "ADMIN";
   lastDeliveredSeq: number;
   lastReadSeq: number;
+  /** Messages up to this seq were sent before they joined. */
+  joinedSeq: number;
 };
 
 /** An image or file in object storage. Fetch a download link with api.attachmentUrl. */
@@ -19,6 +21,10 @@ export type Attachment = {
   size: number;
   width?: number;
   height?: number;
+  /** Voice notes: length in seconds, measured while recording. */
+  duration?: number;
+  /** Voice notes: loudness over time, up to 64 bars from 0 to 31. */
+  waveform?: number[];
 };
 
 export type Reaction = { userId: string; emoji: string };
@@ -100,7 +106,7 @@ export type ChatMessage =
       /** Upload progress, 0 to 1. */
       progress?: number;
       /** Shown while uploading, so a photo appears instantly. */
-      file?: { name: string; contentType: string; size: number; width?: number; height?: number };
+      file?: Omit<Attachment, "key">;
       replyToId?: string;
       /** Shown while sending, so the quote appears instantly. */
       replyTo?: Quoted;

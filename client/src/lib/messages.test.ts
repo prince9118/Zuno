@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { applyChanges, canEdit, contiguousSeq, groupReactions, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
+import { applyChanges, canEdit, contiguousSeq, formatDuration, groupReactions, receiptsFor, snippet, toWaveform, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
 import type { ChatMessage, Conversation, Message } from "./types";
 
 const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
@@ -97,6 +97,7 @@ describe("tickFor", () => {
     role: "MEMBER" as const,
     lastDeliveredSeq: delivered,
     lastReadSeq: read,
+    joinedSeq: 0,
   });
   const conv = (members: ReturnType<typeof member>[]): Conversation => ({
     id: "conv",
@@ -152,8 +153,8 @@ describe("unreadCount", () => {
     updatedAt: "",
     lastMessage: null,
     members: [
-      { id: "me", email: "me@x", name: "me", online: true, lastSeenAt: null, role: "MEMBER", lastDeliveredSeq: myRead, lastReadSeq: myRead },
-      { id: "bob", email: "bob@x", name: "bob", online: false, lastSeenAt: null, role: "MEMBER", lastDeliveredSeq: 0, lastReadSeq: 0 },
+      { id: "me", email: "me@x", name: "me", online: true, lastSeenAt: null, role: "MEMBER", lastDeliveredSeq: myRead, lastReadSeq: myRead, joinedSeq: 0 },
+      { id: "bob", email: "bob@x", name: "bob", online: false, lastSeenAt: null, role: "MEMBER", lastDeliveredSeq: 0, lastReadSeq: 0, joinedSeq: 0 },
     ],
   });
 
@@ -165,8 +166,8 @@ describe("unreadCount", () => {
 
 describe("system messages", () => {
   const members = [
-    { id: "me", email: "me@x", name: "Me", online: true, lastSeenAt: null, role: "ADMIN" as const, lastDeliveredSeq: 0, lastReadSeq: 0 },
-    { id: "bob", email: "bob@x", name: "Bob", online: false, lastSeenAt: null, role: "MEMBER" as const, lastDeliveredSeq: 0, lastReadSeq: 0 },
+    { id: "me", email: "me@x", name: "Me", online: true, lastSeenAt: null, role: "ADMIN" as const, lastDeliveredSeq: 0, lastReadSeq: 0, joinedSeq: 0 },
+    { id: "bob", email: "bob@x", name: "Bob", online: false, lastSeenAt: null, role: "MEMBER" as const, lastDeliveredSeq: 0, lastReadSeq: 0, joinedSeq: 0 },
   ];
   const sys = (senderId: string, meta: any): Message & { meta: any } => ({ ...msg(1), senderId, kind: "SYSTEM", meta });
 
@@ -192,7 +193,7 @@ describe("system messages", () => {
 describe("mergeConversation", () => {
   const member = (id: string, read: number, extra = {}) => ({
     id, email: `${id}@x`, name: id, online: false, lastSeenAt: null, role: "MEMBER" as const,
-    lastDeliveredSeq: read, lastReadSeq: read, ...extra,
+    lastDeliveredSeq: read, lastReadSeq: read, joinedSeq: 0, ...extra,
   });
   const conv = (lastSeq: number, members: ReturnType<typeof member>[], title = "T"): Conversation => ({
     id: "c", type: "GROUP", title, lastSeq, lastChangeSeq: 0, updatedAt: "", lastMessage: null, members,
@@ -247,5 +248,53 @@ describe("canEdit and groupReactions", () => {
       { emoji: "👍", userIds: ["a", "c"] },
       { emoji: "😂", userIds: ["b"] },
     ]);
+  });
+});
+
+describe("voice, search and seen-by helpers", () => {
+  test("formatDuration rounds to whole seconds", () => {
+    expect(formatDuration(0)).toBe("0:00");
+    expect(formatDuration(59.6)).toBe("1:00");
+    expect(formatDuration(75.4)).toBe("1:15");
+  });
+
+  test("a voice note is summarised with its length", () => {
+    const voice = { name: "voice.webm", contentType: "audio/webm", duration: 12.2 };
+    expect(messageText({ body: "", attachment: voice })).toBe("🎤 Voice message (0:12)");
+    // An audio file without a recorded duration is just a file.
+    expect(messageText({ body: "", attachment: { name: "song.mp3", contentType: "audio/mpeg" } })).toBe("📎 song.mp3");
+  });
+
+  test("toWaveform squeezes samples into bars scaled to the loudest", () => {
+    const bars = toWaveform(Array.from({ length: 100 }, (_, i) => i / 100), 10);
+    expect(bars).toHaveLength(10);
+    expect(Math.max(...bars)).toBe(31);
+    expect(bars[0]).toBeLessThan(bars[9]);
+    expect(toWaveform([0.5, 0.25], 48)).toEqual([31, 16]);
+    expect(toWaveform([])).toEqual([]);
+  });
+
+  test("snippet cuts around the first match", () => {
+    const text = "We could meet at the station, or else at the old bakery near the river at eight";
+    const { before, match, after } = snippet(text, "BAKERY", 10);
+    expect(match).toBe("bakery");
+    expect(before).toBe("…t the old ");
+    expect(after.startsWith(" near the river")).toBe(true);
+    expect(snippet("hello", "zzz").match).toBe("");
+  });
+
+  test("receiptsFor sorts members by how far they got, leaving out later joiners", () => {
+    const m = (id: string, delivered: number, read: number, joinedSeq = 0) => ({
+      id, email: `${id}@x`, name: id, online: false, lastSeenAt: null, role: "MEMBER" as const,
+      lastDeliveredSeq: delivered, lastReadSeq: read, joinedSeq,
+    });
+    const conversation: Conversation = {
+      id: "c", type: "GROUP", title: "T", lastSeq: 9, lastChangeSeq: 0, updatedAt: "", lastMessage: null,
+      members: [m("me", 9, 9), m("bob", 9, 5), m("cat", 5, 4), m("dan", 4, 4), m("eve", 9, 9, 6)],
+    };
+    const r = receiptsFor(conversation, 5, "me");
+    expect(r.read.map((x) => x.id)).toEqual(["bob"]);
+    expect(r.delivered.map((x) => x.id)).toEqual(["cat"]);
+    expect(r.waiting.map((x) => x.id)).toEqual(["dan"]); // eve joined at 6, after message 5
   });
 });

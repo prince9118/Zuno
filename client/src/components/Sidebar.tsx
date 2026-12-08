@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { conversationTitle, otherMember, previewText, unreadCount } from "../lib/messages";
+import { api } from "../lib/api";
+import { conversationTitle, messageText, otherMember, previewText, snippet, unreadCount } from "../lib/messages";
 import { useChat } from "../lib/store";
-import type { User } from "../lib/types";
+import type { Message, User } from "../lib/types";
 import { Avatar } from "./Avatar";
-import { BellIcon, ChatIcon, CloseIcon, GroupIcon, PlusIcon, SignOutIcon } from "./Icons";
+import { BellIcon, ChatIcon, CloseIcon, GroupIcon, PlusIcon, SearchIcon, SignOutIcon } from "./Icons";
 import { TypingDots } from "./TypingDots";
 import { formatTime } from "./format";
 import { UserPicker } from "./UserPicker";
@@ -16,6 +17,7 @@ export function Sidebar() {
   const me = useChat((s) => s.me)!;
   const status = useChat((s) => s.status);
   const [mode, setMode] = useState<Mode>("list");
+  const [query, setQuery] = useState("");
 
   return (
     <aside className="sidebar">
@@ -50,7 +52,22 @@ export function Sidebar() {
       <div className="sidebar-body" key={mode === "menu" ? "list" : mode}>
         {mode === "new-chat" && <NewChat onDone={() => setMode("list")} />}
         {mode === "new-group" && <NewGroup onDone={() => setMode("list")} />}
-        {(mode === "list" || mode === "menu") && <ChatList />}
+        {(mode === "list" || mode === "menu") && (
+          <>
+            <label className="search-box">
+              <SearchIcon size={18} />
+              <input
+                type="search"
+                placeholder="Search chats and messages"
+                aria-label="Search chats and messages"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+              />
+            </label>
+            {query.trim() ? <SearchResults query={query.trim()} /> : <ChatList />}
+          </>
+        )}
       </div>
 
       <footer className="me-bar">
@@ -121,6 +138,119 @@ function ChatList() {
         );
       })}
     </ul>
+  );
+}
+
+/**
+ * Messages matching a search, from the server: waits for typing to pause, and
+ * ignores answers to queries the user has already moved past.
+ */
+function useMessageSearch(query: string) {
+  const [results, setResults] = useState<{ query: string; messages: Message[] } | null>(null);
+  useEffect(() => {
+    if (query.length < 2) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const { messages } = await api.searchMessages(query);
+        if (!cancelled) setResults({ query, messages });
+      } catch {
+        if (!cancelled) setResults({ query, messages: [] });
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query]);
+  // Answers for an older query are kept on screen until the new one arrives,
+  // so the list doesn't flash empty on every keystroke.
+  return { messages: results?.messages ?? [], loading: results?.query !== query && query.length >= 2 };
+}
+
+/** Chats whose name matches, then messages that contain the text. */
+function SearchResults({ query }: { query: string }) {
+  const me = useChat((s) => s.me)!;
+  const conversations = useChat((s) => s.conversations);
+  const { openConversation, showMessage } = useChat.getState();
+  const { messages, loading } = useMessageSearch(query);
+  const lower = query.toLowerCase();
+  const chats = Object.values(conversations).filter((c) => conversationTitle(c, me.id).toLowerCase().includes(lower));
+
+  return (
+    <div className="search-results">
+      {chats.length > 0 && (
+        <>
+          <h4 className="search-heading">Chats</h4>
+          <ul className="chat-list">
+            {chats.map((c) => (
+              <li key={c.id}>
+                <button className="chat-item" onClick={() => openConversation(c.id)}>
+                  <Avatar name={conversationTitle(c, me.id)} group={c.type === "GROUP"} online={otherMember(c, me.id)?.online} />
+                  <div className="grow clip">
+                    <div className="title clip">
+                      <Highlight text={conversationTitle(c, me.id)} query={query} />
+                    </div>
+                    <div className="preview clip">{previewText(c, me.id)}</div>
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      <h4 className="search-heading">
+        Messages {loading ? <span className="search-spinner" aria-label="Searching" /> : null}
+      </h4>
+      {query.length < 2 ? (
+        <p className="muted pad">Type at least 2 letters to search messages</p>
+      ) : !loading && messages.length === 0 ? (
+        <p className="muted pad">No messages found</p>
+      ) : (
+        <ul className="chat-list" aria-busy={loading}>
+          {messages.map((m) => {
+            const c = conversations[m.conversationId];
+            if (!c) return null;
+            const sender =
+              m.senderId === me.id
+                ? "You: "
+                : c.type === "GROUP"
+                  ? `${(c.members.find((x) => x.id === m.senderId)?.name ?? "Someone").split(" ")[0]}: `
+                  : "";
+            return (
+              <li key={m.id}>
+                <button className="chat-item" onClick={() => showMessage(c.id, m.id, m.seq)}>
+                  <Avatar name={conversationTitle(c, me.id)} group={c.type === "GROUP"} />
+                  <div className="grow clip">
+                    <div className="row">
+                      <span className="title clip">{conversationTitle(c, me.id)}</span>
+                      <span className="time">{formatTime(m.createdAt)}</span>
+                    </div>
+                    <div className="preview clip">
+                      {sender}
+                      <Highlight text={m.body || messageText(m)} query={query} />
+                    </div>
+                  </div>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** Text with the part matching the search marked. */
+function Highlight({ text, query }: { text: string; query: string }) {
+  const { before, match, after } = snippet(text, query);
+  return (
+    <>
+      {before}
+      {match ? <mark>{match}</mark> : null}
+      {after}
+    </>
   );
 }
 

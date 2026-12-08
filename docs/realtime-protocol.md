@@ -79,13 +79,14 @@ Every `meta` also has `names`: `{ userId: name }` for each person it mentions, c
 
 1. `POST /api/uploads` with `{ conversationId, name, contentType, size }`. The answer is `{ key, url, expiresIn }`.
 2. `PUT` the file to `url` within 5 minutes, with the same `Content-Type` header.
-3. Send `message.send` with `attachment: { key, name, contentType, size, width?, height? }`. Include `width` and `height` for photos, so other clients can reserve the space before the image loads.
+3. Send `message.send` with `attachment: { key, name, contentType, size, width?, height?, duration?, waveform? }`. Include `width` and `height` for photos, so other clients can reserve the space before the image loads. For a voice note, include `duration` (seconds, up to 5 minutes) and `waveform` (up to 64 integers from 0 to 31); a client shows an audio attachment with a `duration` as a voice note.
 
 The server compares the stored object with the attachment before storing the message. If it is missing, has a different size or type, or the key isn't one of your uploads for this conversation, you get an `error` with your `clientMsgId` as `ref`, and a mismatching object is deleted.
 
 | Type | Shown | Max size |
 |---|---|---|
 | `image/jpeg`, `image/png`, `image/gif`, `image/webp` | inline | 10 MB |
+| `audio/webm`, `audio/ogg`, `audio/mp4`, `audio/mpeg`, `audio/wav` | inline (streams into `<audio>`) | 25 MB |
 | anything else | as a file to download | 25 MB |
 
 To display or download an attachment, call `GET /api/conversations/:id/messages/:messageId/attachment`, which returns `{ url, expiresAt }`. The link is valid for an hour. Non-image files are served with `Content-Disposition: attachment`.
@@ -116,7 +117,8 @@ All require `Authorization: Bearer <token>`, except `GET /api/push/public-key`.
 | `GET` | `/api/conversations` | Chat list, most recent first, with `unreadCount` and `lastMessage` |
 | `POST` | `/api/conversations/direct` `{ userId }` | Open (or create) the DM with a user |
 | `POST` | `/api/conversations/group` `{ title, memberIds }` | Create a group. You become its admin. Up to 100 members |
-| `GET` | `/api/conversations/:id` | One conversation. Each member includes `role`, `online`, `lastSeenAt` and their delivered and read markers |
+| `GET` | `/api/conversations/:id` | One conversation. Each member includes `role`, `online`, `lastSeenAt`, their delivered and read markers, and `joinedSeq` (messages up to it were sent before they joined; leave them out of "seen by") |
+| `GET` | `/api/search/messages?q=&conversationId=` | Messages containing `q` (2 to 100 characters, any case), newest first, up to 30. Across all your chats, or one. Only messages you can read; never deleted ones |
 | `PATCH` | `/api/conversations/:id` `{ title }` | Rename a group (admins only) |
 | `POST` | `/api/conversations/:id/members` `{ userIds }` | Add people to a group (admins only). They see messages from this point on, not older history |
 | `DELETE` | `/api/conversations/:id/members/:userId` | Remove someone (admins only), or leave when `:userId` is you. If the last admin leaves, the longest-standing member becomes admin. The group is deleted when nobody is left |
