@@ -21,7 +21,8 @@ A real-time messenger with direct and group chats. Messages arrive instantly, sh
 - Automatic catch-up on missed messages after reconnecting
 - Detection of dead connections, with reconnects using backoff
 - Search for people by name or email
-- Responsive layout for phones and desktop, with dark mode and reduced-motion support
+- Responsive layout for phones and desktop: floating panels, a glass header, a single-pill composer, chat filters (All / Unread / Groups) and a jump-to-latest button that counts new messages
+- Light, dark or system theme, saved per browser and applied before the first paint, with reduced-motion support
 - Delivery ticks that draw themselves as a message is sent, delivered and read
 
 ## How it works

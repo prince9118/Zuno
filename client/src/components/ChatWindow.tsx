@@ -22,6 +22,7 @@ import { Avatar } from "./Avatar";
 import { formatClock, formatDay, formatLastSeen } from "./format";
 import { GroupInfo } from "./GroupInfo";
 import {
+  ArrowDownIcon,
   AttachIcon,
   BackIcon,
   CheckIcon,
@@ -186,7 +187,7 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
     if (stickToBottom.current) {
       if (awaySeq !== null) setAwaySeq(null);
     } else if (awaySeq === null && el.scrollHeight - el.scrollTop - el.clientHeight > 240) {
-      setAwaySeq(lastSeq(messages));
+      setAwaySeq(conversation?.lastSeq ?? 0);
     }
     if (el.scrollTop < 120 && hasOlder && !loadingOlder.current) {
       loadingOlder.current = true;
@@ -271,8 +272,12 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   const infoMessage = infoFor ? loadedById.get(infoFor) : undefined;
   let missed = 0;
   if (awaySeq !== null)
-    for (let i = messages.length - 1; i >= 0 && messages[i].seq > awaySeq; i--)
-      if (messages[i].senderId !== me.id && messages[i].status === "sent") missed++;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.status !== "sent") continue; // your own, still on its way
+      if (m.seq <= awaySeq) break;
+      if (m.senderId !== me.id) missed++;
+    }
   const replyQuote = replyTo ? { id: replyTo.id, name: nameOf(replyTo.senderId), text: messageText(replyTo) } : null;
 
   return (
