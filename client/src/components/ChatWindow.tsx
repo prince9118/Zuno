@@ -112,6 +112,9 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   const stickToBottom = useRef(true);
   const restoreFrom = useRef<number | null>(null);
   const loadingOlder = useRef(false);
+  // While you're scrolled up: the newest seq when you left the bottom, so the
+  // jump button can count what arrived since. Null at the bottom.
+  const [awaySeq, setAwaySeq] = useState<number | null>(null);
   // One side panel at a time: group info, or one message's info.
   const [showInfo, setShowInfo] = useState(false);
   const [infoFor, setInfoFor] = useState<string | null>(null);
@@ -179,6 +182,12 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   async function onScroll() {
     const el = scroller.current!;
     stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    // Only on a change, so scrolling doesn't re-render the chat on every frame.
+    if (stickToBottom.current) {
+      if (awaySeq !== null) setAwaySeq(null);
+    } else if (awaySeq === null && el.scrollHeight - el.scrollTop - el.clientHeight > 240) {
+      setAwaySeq(lastSeq(messages));
+    }
     if (el.scrollTop < 120 && hasOlder && !loadingOlder.current) {
       loadingOlder.current = true;
       restoreFrom.current = el.scrollHeight - el.scrollTop;
@@ -260,6 +269,10 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
   const seenBy =
     lastMineMessage?.status === "sent" ? seenByText(conversation, lastMineMessage.seq, me.id) : null;
   const infoMessage = infoFor ? loadedById.get(infoFor) : undefined;
+  let missed = 0;
+  if (awaySeq !== null)
+    for (let i = messages.length - 1; i >= 0 && messages[i].seq > awaySeq; i--)
+      if (messages[i].senderId !== me.id && messages[i].status === "sent") missed++;
   const replyQuote = replyTo ? { id: replyTo.id, name: nameOf(replyTo.senderId), text: messageText(replyTo) } : null;
 
   return (
@@ -306,15 +319,36 @@ export function ChatWindow({ conversationId }: { conversationId: string }) {
           </div>
         ) : null}
 
-        <Composer
-          conversationId={conversationId}
-          replyTo={replyTo}
-          replyQuote={replyQuote}
-          editing={editing}
-          onCancelContext={cancelContext}
-          onEditLast={editLast}
-          onSent={() => (stickToBottom.current = true)}
-        />
+        <div className="composer-dock">
+          {awaySeq !== null ? (
+            <button
+              className="jump-latest"
+              aria-label={missed ? `${missed} new message${missed === 1 ? "" : "s"}, jump to latest` : "Jump to latest"}
+              title="Jump to latest"
+              onClick={() => {
+                const el = scroller.current!;
+                stickToBottom.current = true;
+                el.scrollTo({ top: el.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+              }}
+            >
+              <ArrowDownIcon size={20} />
+              {missed > 0 ? (
+                <span className="jump-count" key={missed}>
+                  {missed}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+          <Composer
+            conversationId={conversationId}
+            replyTo={replyTo}
+            replyQuote={replyQuote}
+            editing={editing}
+            onCancelContext={cancelContext}
+            onEditLast={editLast}
+            onSent={() => (stickToBottom.current = true)}
+          />
+        </div>
       </main>
       {showInfo && isGroup && <GroupInfo conversation={conversation} onClose={() => setShowInfo(false)} />}
       {infoMessage ? (

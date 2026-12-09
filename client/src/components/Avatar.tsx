@@ -1,5 +1,14 @@
-// Initials on a colour picked from the name, so each person keeps the same colour.
-const COLORS = ["#5b6cff", "#e0613f", "#2a9d8f", "#b5179e", "#e9a23b", "#3a86ff", "#6a994e", "#d1495b"];
+// Initials on a gradient picked from the name, so each person keeps the same colours.
+const GRADIENTS: [string, string][] = [
+  ["#6d7bff", "#4a3fd6"],
+  ["#ff8a5c", "#e0473f"],
+  ["#3cc9a8", "#1f8a8a"],
+  ["#d65bd0", "#8f2bb5"],
+  ["#ffc04d", "#e8822a"],
+  ["#5aa8ff", "#2f62e0"],
+  ["#8ccf63", "#3f8f4e"],
+  ["#ff6f8e", "#c4335a"],
+];
 
 export function Avatar({ name, online, group }: { name: string; online?: boolean; group?: boolean }) {
   let hash = 0;
@@ -10,10 +19,11 @@ export function Avatar({ name, online, group }: { name: string; online?: boolean
     .slice(0, 2)
     .map((p) => p[0]!.toUpperCase())
     .join("");
+  const [from, to] = GRADIENTS[Math.abs(hash) % GRADIENTS.length];
   return (
     <span
       className={`avatar ${group ? "group" : ""}`}
-      style={{ background: COLORS[Math.abs(hash) % COLORS.length] }}
+      style={{ background: `linear-gradient(135deg, ${from}, ${to})` }}
     >
       {initials || "?"}
       {online && <span className="online-dot" aria-label="online" />}

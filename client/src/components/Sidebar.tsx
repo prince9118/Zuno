@@ -4,20 +4,28 @@ import { conversationTitle, messageText, otherMember, previewText, snippet, unre
 import { useChat } from "../lib/store";
 import type { Message, User } from "../lib/types";
 import { Avatar } from "./Avatar";
-import { BellIcon, ChatIcon, CloseIcon, GroupIcon, PlusIcon, SearchIcon, SignOutIcon } from "./Icons";
+import { BellIcon, ChatIcon, CloseIcon, GroupIcon, MonitorIcon, MoonIcon, PlusIcon, SearchIcon, SignOutIcon, SunIcon } from "./Icons";
 import { TypingDots } from "./TypingDots";
 import { formatTime } from "./format";
 import { UserPicker } from "./UserPicker";
 import { useUserSearch } from "./useUserSearch";
 import { disablePush, enablePush, pushState, type PushState } from "../lib/push";
+import { nextTheme, setTheme, useTheme, type Theme } from "../lib/theme";
 
 type Mode = "list" | "menu" | "new-chat" | "new-group";
+type Filter = "all" | "unread" | "groups";
+const FILTERS: { id: Filter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "unread", label: "Unread" },
+  { id: "groups", label: "Groups" },
+];
 
 export function Sidebar() {
   const me = useChat((s) => s.me)!;
   const status = useChat((s) => s.status);
   const [mode, setMode] = useState<Mode>("list");
   const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
 
   return (
     <aside className="sidebar">
@@ -65,7 +73,25 @@ export function Sidebar() {
                 onKeyDown={(e) => e.key === "Escape" && setQuery("")}
               />
             </label>
-            {query.trim() ? <SearchResults query={query.trim()} /> : <ChatList />}
+            {query.trim() ? (
+              <SearchResults query={query.trim()} />
+            ) : (
+              <>
+                <div className="filters" role="group" aria-label="Show">
+                  {FILTERS.map((f) => (
+                    <button
+                      key={f.id}
+                      className={`filter ${filter === f.id ? "on" : ""}`}
+                      aria-pressed={filter === f.id}
+                      onClick={() => setFilter(f.id)}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <ChatList filter={filter} />
+              </>
+            )}
           </>
         )}
       </div>
@@ -79,6 +105,7 @@ export function Sidebar() {
             {statusLabel[status]}
           </div>
         </div>
+        <ThemeToggle />
         <button className="icon" title="Sign out" onClick={useChat.getState().logout}>
           <SignOutIcon />
         </button>
@@ -89,7 +116,33 @@ export function Sidebar() {
 
 const statusLabel = { online: "Connected", connecting: "Connecting…", offline: "Offline, reconnecting" };
 
-function ChatList() {
+const themeLabel: Record<Theme, string> = { system: "Theme: same as system", light: "Theme: light", dark: "Theme: dark" };
+
+/** One button that steps through system, light and dark. */
+function ThemeToggle() {
+  const theme = useTheme();
+  const Icon = theme === "light" ? SunIcon : theme === "dark" ? MoonIcon : MonitorIcon;
+  return (
+    <button
+      className="icon theme-toggle"
+      title={`${themeLabel[theme]} (click to change)`}
+      aria-label={themeLabel[theme]}
+      onClick={() => setTheme(nextTheme(theme))}
+    >
+      <span className="theme-icon" key={theme}>
+        <Icon />
+      </span>
+    </button>
+  );
+}
+
+const emptyText: Record<Filter, string> = {
+  all: "No chats yet. Press + to start one.",
+  unread: "You're all caught up.",
+  groups: "No groups yet. Press + to make one.",
+};
+
+function ChatList({ filter }: { filter: Filter }) {
   const me = useChat((s) => s.me)!;
   const conversations = useChat((s) => s.conversations);
   const activeId = useChat((s) => s.activeId);
@@ -97,13 +150,22 @@ function ChatList() {
   const openConversation = useChat((s) => s.openConversation);
 
   const sorted = useMemo(
-    () => Object.values(conversations).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [conversations],
+    () =>
+      Object.values(conversations)
+        .filter((c) =>
+          filter === "unread"
+            ? unreadCount(c, me.id) > 0 || c.id === activeId // the open chat stays while you read it
+            : filter === "groups"
+              ? c.type === "GROUP"
+              : true,
+        )
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    [conversations, filter, me.id, activeId],
   );
 
   return (
     <ul className="chat-list">
-      {sorted.length === 0 && <li className="list-empty">No chats yet. Press + to start one.</li>}
+      {sorted.length === 0 && <li className="list-empty">{emptyText[filter]}</li>}
       {sorted.map((c) => {
         const title = conversationTitle(c, me.id);
         const typers = Object.keys(typing[c.id] ?? {});
@@ -114,7 +176,9 @@ function ChatList() {
             : "typing…";
         return (
           <li key={c.id}>
-            <button className={`chat-item ${c.id === activeId ? "active" : ""}`} onClick={() => openConversation(c.id)}>
+            <button
+              className={`chat-item ${c.id === activeId ? "active" : ""} ${unread > 0 ? "unread" : ""}`}
+              onClick={() => openConversation(c.id)}>
               <Avatar name={title} group={c.type === "GROUP"} online={otherMember(c, me.id)?.online} />
               <div className="grow clip">
                 <div className="row">
