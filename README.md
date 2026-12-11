@@ -65,6 +65,17 @@ docs/     architecture and protocol documentation
 
 Requirements: [Bun](https://bun.sh) and Docker.
 
+**Quick start** (the server runs in Docker; only the web client runs on your machine):
+
+```bash
+cd server && cp .env.example .env    # set JWT_SECRET first
+docker compose up -d --build         # Postgres, Redis, S3 and the API on :4000 (migrations run on start)
+curl http://localhost:4000/health    # {"status":"ok"}
+cd ../client && bun install && bun run dev   # open http://localhost:5173
+```
+
+**Development setup** (the server runs on your machine and reloads on changes):
+
 ```bash
 # 1. Infrastructure and server setup
 cd server
