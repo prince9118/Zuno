@@ -4,6 +4,7 @@ import {
   conversationTitle,
   DELETED_TEXT,
   groupReactions,
+  isMuted,
   isSystem,
   formatDuration,
   messageText,
@@ -15,21 +16,26 @@ import {
   type Tick,
 } from "../lib/messages";
 import { useChat } from "../lib/store";
-import type { ChatMessage, Conversation, Message, Quoted } from "../lib/types";
+import type { ChatMessage, ChatSettings, Conversation, Message, Quoted } from "../lib/types";
 import { canRecord, recordingError, startRecording, type Recorder } from "../lib/voice";
 import { AttachmentView } from "./AttachmentView";
 import { Avatar } from "./Avatar";
 import { formatClock, formatDay, formatLastSeen } from "./format";
 import { GroupInfo } from "./GroupInfo";
 import {
+  ArchiveIcon,
   ArrowDownIcon,
   AttachIcon,
   BackIcon,
+  BellIcon,
+  BellOffIcon,
   CheckIcon,
   CloseIcon,
   EditIcon,
   InfoIcon,
   MicIcon,
+  MoreIcon,
+  PinIcon,
   ReplyIcon,
   SendIcon,
   SmileIcon,
@@ -411,8 +417,92 @@ function ChatHeader({ conversationId, onOpenInfo }: { conversationId: string; on
           </div>
         </div>
       </button>
+      <ChatMenu conversation={conversation} />
     </header>
   );
+}
+
+/** Your own settings for the chat: pin, mute, archive. */
+function ChatMenu({ conversation }: { conversation: Conversation }) {
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLDivElement>(null);
+  const chatSettings = useChat((s) => s.chatSettings);
+
+  // Closes on a click anywhere else, or Escape.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => !anchor.current?.contains(e.target as Node) && setOpen(false);
+    const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const run = (settings: ChatSettings) => {
+    setOpen(false);
+    void chatSettings(conversation.id, settings);
+  };
+  const muted = isMuted(conversation);
+  const forever = muted && new Date(conversation.mutedUntil!).getUTCFullYear() >= 9999;
+
+  return (
+    <div className="menu-anchor" ref={anchor}>
+      <button className="icon" title="Chat options" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <MoreIcon />
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          {!conversation.archived && (
+            <button role="menuitem" onClick={() => run({ pinned: !conversation.pinnedAt })}>
+              <PinIcon size={18} />
+              {conversation.pinnedAt ? "Unpin chat" : "Pin chat"}
+            </button>
+          )}
+          {muted ? (
+            <button role="menuitem" onClick={() => run({ mute: null })}>
+              <BellIcon size={18} />
+              <span className="menu-text">
+                Unmute
+                <small>{forever ? "Muted always" : `Muted until ${formatMuteEnd(conversation.mutedUntil!)}`}</small>
+              </span>
+            </button>
+          ) : (
+            <>
+              <div className="menu-label">Mute notifications</div>
+              <button role="menuitem" onClick={() => run({ mute: "8h" })}>
+                <BellOffIcon size={18} />
+                For 8 hours
+              </button>
+              <button role="menuitem" onClick={() => run({ mute: "1w" })}>
+                <BellOffIcon size={18} />
+                For 1 week
+              </button>
+              <button role="menuitem" onClick={() => run({ mute: "always" })}>
+                <BellOffIcon size={18} />
+                Always
+              </button>
+            </>
+          )}
+          <div className="menu-divider" />
+          <button role="menuitem" onClick={() => run({ archived: !conversation.archived })}>
+            <ArchiveIcon size={18} />
+            {conversation.archived ? "Unarchive chat" : "Archive chat"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatMuteEnd(iso: string) {
+  const end = new Date(iso);
+  const sameDay = end.toDateString() === new Date().toDateString();
+  return sameDay
+    ? end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : end.toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 }
 
 type RowProps = {

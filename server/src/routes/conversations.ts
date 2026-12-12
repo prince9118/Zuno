@@ -11,6 +11,7 @@ import {
   getMemberIdsWhoSee,
   getMessages,
   listConversations,
+  updateSettings,
 } from "../services/conversations";
 import { deleteMessage, editMessage, reactToMessage } from "../services/messages";
 import { addMembers, createGroup, MAX_GROUP_MEMBERS, removeMember, renameGroup } from "../services/groups";
@@ -90,6 +91,23 @@ router.delete("/:id/members/:userId", async (req, res) => {
   const { message, memberIds, removedId } = await removeMember(res.locals.userId, req.params.id, req.params.userId);
   notifyGroupChange(hubOf(req), req.params.id, memberIds, message, removedId);
   res.status(204).end();
+});
+
+// Pin, mute or archive: this member's own view of the chat.
+const settingsSchema = z
+  .object({
+    pinned: z.boolean().optional(),
+    mute: z.enum(["8h", "1w", "always"]).nullable().optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine((s) => Object.values(s).some((v) => v !== undefined), { message: "Nothing to change" });
+
+router.patch("/:id/settings", async (req, res) => {
+  const settings = settingsSchema.parse(req.body);
+  await updateSettings(res.locals.userId, req.params.id, settings);
+  // The member's other tabs and devices fetch their copy again.
+  hubOf(req).sendToUsers([res.locals.userId], { type: "conversation.updated", conversationId: req.params.id });
+  res.json({ conversation: await present(hubOf(req), await getConversationSummary(res.locals.userId, req.params.id)) });
 });
 
 router.get("/:id", async (req, res) => {

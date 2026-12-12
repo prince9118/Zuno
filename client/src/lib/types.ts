@@ -83,6 +83,17 @@ export type Conversation = {
   updatedAt: string;
   lastMessage: Message | null;
   members: Member[];
+  /** Your own settings for this chat; nobody else sees them. */
+  pinnedAt: string | null;
+  /** Muted until then (year 9999 means always); null when not muted. */
+  mutedUntil: string | null;
+  archived: boolean;
+};
+
+export type ChatSettings = {
+  pinned?: boolean;
+  mute?: "8h" | "1w" | "always" | null;
+  archived?: boolean;
 };
 
 /**

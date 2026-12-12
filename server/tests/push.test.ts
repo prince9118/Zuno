@@ -64,6 +64,22 @@ describe("push notifications", () => {
     await a.close();
   });
 
+  test("a member who muted the chat is not notified", async () => {
+    const [alice, bob, carol] = await Promise.all([t.register("alice"), t.register("bob"), t.register("carol")]);
+    const group = await t.createGroup(alice, "Loud", [bob, carol]);
+    await subscribe(bob);
+    const carolsPhone = await subscribe(carol);
+    const res = await t.api(bob, `/conversations/${group}/settings`, { method: "PATCH", body: JSON.stringify({ mute: "1w" }) });
+    expect(res.status).toBe(200);
+
+    const a = await t.connect(alice);
+    a.send(sendMsg(group, "anyone?"));
+    await a.waitFor((e) => e.type === "message.ack");
+    const pushes = await waitForPushes(1);
+    expect(pushes.map((p) => p.endpoint)).toEqual([carolsPhone]);
+    await a.close();
+  });
+
   test("nobody is notified when everyone has the app open", async () => {
     const [alice, bob] = await Promise.all([t.register("alice"), t.register("bob")]);
     const id = await t.openDirect(alice, bob);

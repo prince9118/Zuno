@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { applyChanges, canEdit, contiguousSeq, formatDuration, groupReactions, receiptsFor, snippet, toWaveform, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
+import { applyChanges, canEdit, contiguousSeq, isMuted, sortChats, formatDuration, groupReactions, receiptsFor, snippet, toWaveform, highestSeq, lowestSeq, mergeConversation, mergeMessages, messageText, previewText, systemText, tickFor, unreadCount } from "./messages";
 import type { ChatMessage, Conversation, Message } from "./types";
 
 const msg = (seq: number, clientMsgId = `c${seq}`): Message => ({
@@ -104,7 +104,7 @@ describe("tickFor", () => {
     type: "GROUP",
     title: null,
     lastSeq: 10,
-    lastChangeSeq: 0,
+    lastChangeSeq: 0, pinnedAt: null, mutedUntil: null, archived: false,
     updatedAt: "",
     lastMessage: null,
     members,
@@ -149,7 +149,7 @@ describe("unreadCount", () => {
     type: "DIRECT",
     title: null,
     lastSeq,
-    lastChangeSeq: 0,
+    lastChangeSeq: 0, pinnedAt: null, mutedUntil: null, archived: false,
     updatedAt: "",
     lastMessage: null,
     members: [
@@ -183,7 +183,7 @@ describe("system messages", () => {
   });
 
   test("chat list previews show system text, and sender names in groups", () => {
-    const base: Conversation = { id: "c", type: "GROUP", title: "T", lastSeq: 1, lastChangeSeq: 0, updatedAt: "", members, lastMessage: null };
+    const base: Conversation = { id: "c", type: "GROUP", title: "T", lastSeq: 1, lastChangeSeq: 0, pinnedAt: null, mutedUntil: null, archived: false, updatedAt: "", members, lastMessage: null };
     expect(previewText({ ...base, lastMessage: sys("bob", { action: "left", names: {} }) }, "me")).toBe("Bob left");
     expect(previewText({ ...base, lastMessage: { ...msg(2), senderId: "bob", body: "hi" } }, "me")).toBe("Bob: hi");
     expect(previewText({ ...base, type: "DIRECT", lastMessage: { ...msg(2), senderId: "bob", body: "hi" } }, "me")).toBe("hi");
@@ -196,7 +196,7 @@ describe("mergeConversation", () => {
     lastDeliveredSeq: read, lastReadSeq: read, joinedSeq: 0, ...extra,
   });
   const conv = (lastSeq: number, members: ReturnType<typeof member>[], title = "T"): Conversation => ({
-    id: "c", type: "GROUP", title, lastSeq, lastChangeSeq: 0, updatedAt: "", lastMessage: null, members,
+    id: "c", type: "GROUP", title, lastSeq, lastChangeSeq: 0, pinnedAt: null, mutedUntil: null, archived: false, updatedAt: "", lastMessage: null, members,
   });
 
   test("an older snapshot cannot move read markers backwards (no unread badge on an open chat)", () => {
@@ -289,12 +289,34 @@ describe("voice, search and seen-by helpers", () => {
       lastDeliveredSeq: delivered, lastReadSeq: read, joinedSeq,
     });
     const conversation: Conversation = {
-      id: "c", type: "GROUP", title: "T", lastSeq: 9, lastChangeSeq: 0, updatedAt: "", lastMessage: null,
+      id: "c", type: "GROUP", title: "T", lastSeq: 9, lastChangeSeq: 0, pinnedAt: null, mutedUntil: null, archived: false, updatedAt: "", lastMessage: null,
       members: [m("me", 9, 9), m("bob", 9, 5), m("cat", 5, 4), m("dan", 4, 4), m("eve", 9, 9, 6)],
     };
     const r = receiptsFor(conversation, 5, "me");
     expect(r.read.map((x) => x.id)).toEqual(["bob"]);
     expect(r.delivered.map((x) => x.id)).toEqual(["cat"]);
     expect(r.waiting.map((x) => x.id)).toEqual(["dan"]); // eve joined at 6, after message 5
+  });
+});
+
+describe("pinned and muted chats", () => {
+  const chat = (id: string, updatedAt: string, pinnedAt: string | null = null) => ({ id, updatedAt, pinnedAt });
+
+  test("pinned chats come first, latest pin on top; the rest by activity", () => {
+    const sorted = sortChats([
+      chat("old", "2026-01-01"),
+      chat("pinnedFirst", "2025-01-01", "2026-02-01"),
+      chat("new", "2026-03-01"),
+      chat("pinnedLast", "2025-01-01", "2026-02-05"),
+    ]);
+    expect(sorted.map((c) => c.id)).toEqual(["pinnedLast", "pinnedFirst", "new", "old"]);
+  });
+
+  test("muted only until mutedUntil", () => {
+    const now = Date.parse("2026-06-01T12:00:00Z");
+    expect(isMuted({ mutedUntil: null }, now)).toBe(false);
+    expect(isMuted({ mutedUntil: "2026-06-01T13:00:00Z" }, now)).toBe(true);
+    expect(isMuted({ mutedUntil: "2026-06-01T11:00:00Z" }, now)).toBe(false);
+    expect(isMuted({ mutedUntil: "9999-12-31T00:00:00Z" }, now)).toBe(true);
   });
 });

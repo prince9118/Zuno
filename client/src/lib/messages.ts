@@ -212,6 +212,23 @@ export function otherMember(conversation: Conversation, myId: string): Member | 
  * (it was built before our own read receipt reached the server), and taking it
  * as-is would bring back an unread badge for a chat that is open on screen.
  */
+/** Muted right now: mutedUntil is in the future. */
+export function isMuted(c: Pick<Conversation, "mutedUntil">, now = Date.now()) {
+  return c.mutedUntil !== null && new Date(c.mutedUntil).getTime() > now;
+}
+
+/** Pinned chats first (the latest pin on top), then the most recently active. */
+export function sortChats<T extends Pick<Conversation, "pinnedAt" | "updatedAt">>(chats: T[]): T[] {
+  return [...chats].sort((a, b) => {
+    if (a.pinnedAt || b.pinnedAt) {
+      if (!a.pinnedAt) return 1;
+      if (!b.pinnedAt) return -1;
+      return b.pinnedAt.localeCompare(a.pinnedAt);
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
 export function mergeConversation(prev: Conversation | undefined, next: Conversation): Conversation {
   if (!prev) return next;
   const a = prev.lastMessage;

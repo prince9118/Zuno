@@ -96,6 +96,10 @@ function toSummary(m: MembershipWithConversation) {
     lastChangeSeq: c.lastChangeSeq,
     updatedAt: c.updatedAt,
     unreadCount: c.lastSeq - m.lastReadSeq,
+    // This member's own settings.
+    pinnedAt: m.pinnedAt,
+    mutedUntil: m.mutedUntil && m.mutedUntil > new Date() ? m.mutedUntil : null,
+    archived: m.archivedAt !== null,
     lastMessage: c.messages[0] ? forViewer(c.messages[0], m.joinedSeq) : null,
     members: c.members.map((mm) => ({
       ...mm.user,
@@ -116,6 +120,56 @@ export async function getConversationSummary(userId: string, conversationId: str
   });
   if (!membership) throw notFound("Conversation");
   return toSummary(membership);
+}
+
+export const MAX_PINNED = 3;
+/** Muting "always" is stored as this date, so "is it muted?" is one comparison everywhere. */
+export const MUTED_FOREVER = new Date("9999-12-31T00:00:00Z");
+const MUTE_HOURS = { "8h": 8, "1w": 24 * 7 } as const;
+
+export type ChatSettings = {
+  pinned?: boolean;
+  /** How long to mute for, or null to unmute. */
+  mute?: keyof typeof MUTE_HOURS | "always" | null;
+  archived?: boolean;
+};
+
+/**
+ * Pin, mute or archive a chat, for this member only. Archiving unpins, as
+ * there is no point keeping an archived chat on top of a list it isn't in.
+ */
+export async function updateSettings(userId: string, conversationId: string, settings: ChatSettings) {
+  await assertMember(userId, conversationId);
+  const data: Prisma.ConversationMemberUpdateInput = {};
+  if (settings.pinned !== undefined) data.pinnedAt = settings.pinned ? new Date() : null;
+  if (settings.archived !== undefined) {
+    data.archivedAt = settings.archived ? new Date() : null;
+    if (settings.archived) data.pinnedAt = null;
+  }
+  if (settings.mute !== undefined)
+    data.mutedUntil =
+      settings.mute === null
+        ? null
+        : settings.mute === "always"
+          ? MUTED_FOREVER
+          : new Date(Date.now() + MUTE_HOURS[settings.mute] * 3_600_000);
+
+  if (settings.pinned && !settings.archived) {
+    const pinned = await prisma.conversationMember.count({
+      where: { userId, pinnedAt: { not: null }, NOT: { conversationId } },
+    });
+    if (pinned >= MAX_PINNED) throw badRequest(`You can pin up to ${MAX_PINNED} chats`);
+  }
+  await prisma.conversationMember.update({ where: { conversationId_userId: { conversationId, userId } }, data });
+}
+
+/** Of these users, the ones who have muted the chat right now. */
+export async function getMutedIds(conversationId: string, userIds: string[]) {
+  const rows = await prisma.conversationMember.findMany({
+    where: { conversationId, userId: { in: userIds }, mutedUntil: { gt: new Date() } },
+    select: { userId: true },
+  });
+  return new Set(rows.map((r) => r.userId));
 }
 
 /** The chat list: most recently active first. */

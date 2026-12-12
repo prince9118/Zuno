@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { prisma } from "../db";
+import { getMutedIds } from "./conversations";
 import { pushActive, sendPush } from "../push";
 import type { Hub } from "../realtime/hub";
 
@@ -71,7 +72,9 @@ function preview(message: NewMessage) {
 export async function notifyOfflineMembers(hub: Hub, message: NewMessage, memberIds: string[]) {
   if (!pushActive() || message.kind !== "TEXT") return;
   try {
-    const recipients = memberIds.filter((id) => id !== message.senderId);
+    // Nobody who muted the chat gets a notification.
+    const muted = await getMutedIds(message.conversationId, memberIds);
+    const recipients = memberIds.filter((id) => id !== message.senderId && !muted.has(id));
     const connected = await hub.presence.connectedSet(recipients);
     const offline = recipients.filter((id) => !connected.has(id));
     if (!offline.length) return;

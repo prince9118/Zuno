@@ -21,6 +21,7 @@ A real-time messenger with direct and group chats. Messages arrive instantly, sh
 - Automatic catch-up on missed messages after reconnecting
 - Detection of dead connections, with reconnects using backoff
 - Search for people by name or email
+- Pin up to 3 chats to the top, mute a chat for 8 hours, a week or always (no notifications, a grey unread count), and archive chats into their own folder; these settings are yours alone
 - Responsive layout for phones and desktop: floating panels, a glass header, a single-pill composer, chat filters (All / Unread / Groups) and a jump-to-latest button that counts new messages
 - Light, dark or system theme, saved per browser and applied before the first paint, with reduced-motion support
 - Delivery ticks that draw themselves as a message is sent, delivered and read
@@ -118,8 +119,8 @@ To try several instances, start a second server with `PORT=4001 bun run dev`; bo
 
 ## Tests
 
-- **Server** (66 tests): end-to-end tests against a real HTTP server, real WebSocket clients, Postgres, Redis and S3. They cover delivery, retry deduplication, ordering, receipts, access control, pagination, groups, replies, reactions, edits and deletes, search, voice notes, presence, two instances talking through Redis, upload tampering, and push notifications.
-- **Client** (29 tests): unit tests for message merging, applying edits, "seen by", search snippets, waveforms, gap detection, ticks, unread counts, system message and attachment text, and merging server snapshots.
-- **Browser** (6 tests): Playwright drives two or three real Chrome sessions through chatting, going offline and back, replies, reactions, edits and deletes, search, recording and playing voice notes with a fake microphone, "seen by", groups, presence, photos and files, and push notifications.
+- **Server** (72 tests): end-to-end tests against a real HTTP server, real WebSocket clients, Postgres, Redis and S3. They cover delivery, retry deduplication, ordering, receipts, access control, pagination, groups, replies, reactions, edits and deletes, search, voice notes, pin, mute and archive, presence, two instances talking through Redis, upload tampering, and push notifications.
+- **Client** (31 tests): unit tests for message merging, applying edits, "seen by", search snippets, waveforms, gap detection, ticks, unread counts, pinned-first sorting, muting, system message and attachment text, and merging server snapshots.
+- **Browser** (7 tests): Playwright drives two or three real Chrome sessions through chatting, going offline and back, replies, reactions, edits and deletes, search, recording and playing voice notes with a fake microphone, "seen by", pinning, muting and archiving, groups, presence, photos and files, and push notifications.
 
 

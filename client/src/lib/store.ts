@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { ApiError, api, setToken, setUnauthorizedHandler } from "./api";
 import { applyChanges, contiguousSeq, highestSeq, lowestSeq, mergeConversation, mergeMessages } from "./messages";
 import { ChatSocket, type SocketStatus } from "./socket";
-import type { Attachment, ChatMessage, Conversation, Message, Quoted, ServerEvent, User } from "./types";
+import type { Attachment, ChatMessage, ChatSettings, Conversation, Message, Quoted, ServerEvent, User } from "./types";
 import { forgetPush } from "./push";
 import { checkFile, imageSize, localPreviews, uploadFile } from "./uploads";
 
@@ -36,6 +36,8 @@ type State = {
   startDirectChat: (userId: string) => Promise<void>;
   createGroup: (title: string, memberIds: string[]) => Promise<void>;
   renameGroup: (id: string, title: string) => Promise<void>;
+  /** Pin, mute or archive a chat; a failure shows as a notice. */
+  chatSettings: (id: string, settings: ChatSettings) => Promise<void>;
   addMembers: (id: string, userIds: string[]) => Promise<void>;
   removeMember: (id: string, userId: string) => Promise<void>;
   leaveGroup: (id: string) => Promise<void>;
@@ -156,6 +158,16 @@ export const useChat = create<State>()((set, get) => ({
 
   // For group changes the REST response updates this tab straight away; the
   // conversation.updated and message.new events update everyone else.
+  async chatSettings(id, settings) {
+    try {
+      upsertConversation((await api.chatSettings(id, settings)).conversation);
+      // Archiving the open chat closes it: it is no longer in the list you came from.
+      if (settings.archived && get().activeId === id) set({ activeId: null });
+    } catch (err) {
+      get().showNotice(err instanceof ApiError ? err.message : "Couldn't reach the server. Try again.");
+    }
+  },
+
   async renameGroup(id, title) {
     upsertConversation((await api.renameGroup(id, title)).conversation);
   },

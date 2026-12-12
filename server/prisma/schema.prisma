@@ -78,6 +78,13 @@ model ConversationMember {
   // messages after it, so people added to a group do not see older history.
   joinedSeq        Int        @default(0)
   joinedAt         DateTime   @default(now())
+  // This member's own settings for the chat; nobody else sees them.
+  // Pinned chats sort first, newest pin on top (at most MAX_PINNED of them).
+  pinnedAt         DateTime?
+  // No push notifications until then. "Always" is stored as a far-future date.
+  mutedUntil       DateTime?
+  // Archived chats leave the main list and stay archived when messages arrive.
+  archivedAt       DateTime?
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)

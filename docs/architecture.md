@@ -161,6 +161,9 @@ erDiagram
         int lastDeliveredSeq
         int lastReadSeq
         int joinedSeq "sees messages after this"
+        datetime pinnedAt "null when not pinned"
+        datetime mutedUntil "null when not muted"
+        datetime archivedAt "null when not archived"
     }
     Message {
         uuid id PK
@@ -194,6 +197,7 @@ What each design choice is for:
   - unread count = `Conversation.lastSeq − lastReadSeq`
 
   Marking a whole chat as read is therefore one row update, however many messages it covers.
+- **`pinnedAt`, `mutedUntil` and `archivedAt`** are the member's own settings for the chat, so they live on the membership row, not the conversation: Alice muting a group changes nothing for Bob. `PATCH /api/conversations/:id/settings` changes them (`{ pinned, mute: "8h" | "1w" | "always" | null, archived }`) and sends `conversation.updated` to that member only, so their other tabs refetch. Muting "always" is stored as the year 9999, so "is it muted?" is one comparison (`mutedUntil > now`) in SQL and in the client. At most 3 chats can be pinned; archiving unpins. Archived chats stay archived when new messages arrive.
 - **`joinedSeq`** is the conversation's `lastSeq` when the member joined. History queries return only messages after it, so people added to a group see nothing from before they joined (see [9](#9-group-chats)).
 - **`Message.kind` and `meta`**: group changes ("Alice added Bob") are stored as `SYSTEM` messages in the same seq timeline as normal messages (see [9.2](#92-changes-are-messages)).
 - **`User.lastSeenAt`** is written when a user's last connection closes (see [8](#8-presence-and-last-seen)).
@@ -524,6 +528,7 @@ sequenceDiagram
     SW->>B: open /?chat=<id> (or focus an open tab and switch chat)
 ```
 
+- **Muted chats are silent.** Members whose `mutedUntil` is in the future are left out before anything else is checked.
 - **Only people with no connection are notified.** After a message is stored and delivered, the server asks the presence store which members have no open connection on any instance, and pushes only to them. The grace period doesn't apply here: someone who closed the tab a second ago should be notified.
 - **The push service can't read messages.** Web Push encrypts the payload for the browser's keys, and VAPID signs the request so the push service knows it comes from us. The payload carries the title, a preview of at most 120 characters and the chat id.
 - **One notification per chat.** Notifications use the chat id as their `tag`, so a newer message replaces the older notification instead of stacking.
@@ -562,6 +567,7 @@ VAPID keys come from `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` (`bunx web-push 
 | Password | 8–128 characters | `routes/auth.ts` |
 | Token lifetime | 7 days | `auth.ts` |
 | Group size | 100 members | `services/groups.ts` |
+| Pinned chats | 3 per person | `services/conversations.ts` |
 | Offline grace period | 5 s before "last seen" is announced | `realtime/presence.ts` |
 | Presence entry without heartbeat | ignored after 90 s | `realtime/redis.ts` |
 | Photo (JPEG, PNG, GIF, WebP) | 10 MB | `services/uploads.ts` |

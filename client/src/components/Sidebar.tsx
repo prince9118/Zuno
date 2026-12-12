@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
-import { conversationTitle, messageText, otherMember, previewText, snippet, unreadCount } from "../lib/messages";
+import { conversationTitle, isMuted, messageText, otherMember, previewText, snippet, sortChats, unreadCount } from "../lib/messages";
 import { useChat } from "../lib/store";
 import type { Message, User } from "../lib/types";
 import { Avatar } from "./Avatar";
-import { BellIcon, ChatIcon, CloseIcon, GroupIcon, MonitorIcon, MoonIcon, PlusIcon, SearchIcon, SignOutIcon, SunIcon } from "./Icons";
+import { ArchiveIcon, BackIcon, BellIcon, BellOffIcon, ChatIcon, CloseIcon, GroupIcon, MonitorIcon, PinIcon, MoonIcon, PlusIcon, SearchIcon, SignOutIcon, SunIcon } from "./Icons";
 import { TypingDots } from "./TypingDots";
 import { formatTime } from "./format";
 import { UserPicker } from "./UserPicker";
@@ -12,7 +12,7 @@ import { useUserSearch } from "./useUserSearch";
 import { disablePush, enablePush, pushState, type PushState } from "../lib/push";
 import { nextTheme, setTheme, useTheme, type Theme } from "../lib/theme";
 
-type Mode = "list" | "menu" | "new-chat" | "new-group";
+type Mode = "list" | "menu" | "new-chat" | "new-group" | "archived";
 type Filter = "all" | "unread" | "groups";
 const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
@@ -60,6 +60,18 @@ export function Sidebar() {
       <div className="sidebar-body" key={mode === "menu" ? "list" : mode}>
         {mode === "new-chat" && <NewChat onDone={() => setMode("list")} />}
         {mode === "new-group" && <NewGroup onDone={() => setMode("list")} />}
+        {mode === "archived" && (
+          <div className="panel-body">
+            <div className="panel-heading">
+              <button className="icon" title="Back to chats" onClick={() => setMode("list")}>
+                <BackIcon />
+              </button>
+              <h3 className="panel-title">Archived</h3>
+            </div>
+            <p className="panel-hint">Archived chats stay here when new messages arrive.</p>
+            <ChatList filter="all" archived />
+          </div>
+        )}
         {(mode === "list" || mode === "menu") && (
           <>
             <label className="search-box">
@@ -89,7 +101,8 @@ export function Sidebar() {
                     </button>
                   ))}
                 </div>
-                <ChatList filter={filter} />
+                {filter === "all" && <ArchivedRow onOpen={() => setMode("archived")} />}
+                <ChatList filter={filter} archived={false} />
               </>
             )}
           </>
@@ -142,7 +155,25 @@ const emptyText: Record<Filter, string> = {
   groups: "No groups yet. Press + to make one.",
 };
 
-function ChatList({ filter }: { filter: Filter }) {
+/** "Archived (n)" above the chat list, when anything is archived. */
+function ArchivedRow({ onOpen }: { onOpen: () => void }) {
+  const me = useChat((s) => s.me)!;
+  const conversations = useChat((s) => s.conversations);
+  const archived = Object.values(conversations).filter((c) => c.archived);
+  if (!archived.length) return null;
+  const unreadChats = archived.filter((c) => unreadCount(c, me.id) > 0).length;
+  return (
+    <button className="archived-row" onClick={onOpen}>
+      <span className="archived-icon">
+        <ArchiveIcon size={20} />
+      </span>
+      <span className="grow title">Archived</span>
+      <span className={unreadChats ? "archived-count unread" : "archived-count"}>{unreadChats || archived.length}</span>
+    </button>
+  );
+}
+
+function ChatList({ filter, archived }: { filter: Filter; archived: boolean }) {
   const me = useChat((s) => s.me)!;
   const conversations = useChat((s) => s.conversations);
   const activeId = useChat((s) => s.activeId);
@@ -151,21 +182,23 @@ function ChatList({ filter }: { filter: Filter }) {
 
   const sorted = useMemo(
     () =>
-      Object.values(conversations)
-        .filter((c) =>
-          filter === "unread"
-            ? unreadCount(c, me.id) > 0 || c.id === activeId // the open chat stays while you read it
-            : filter === "groups"
-              ? c.type === "GROUP"
-              : true,
-        )
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    [conversations, filter, me.id, activeId],
+      sortChats(
+        Object.values(conversations).filter(
+          (c) =>
+            c.archived === archived &&
+            (filter === "unread"
+              ? unreadCount(c, me.id) > 0 || c.id === activeId // the open chat stays while you read it
+              : filter === "groups"
+                ? c.type === "GROUP"
+                : true),
+        ),
+      ),
+    [conversations, filter, me.id, activeId, archived],
   );
 
   return (
     <ul className="chat-list">
-      {sorted.length === 0 && <li className="list-empty">{emptyText[filter]}</li>}
+      {sorted.length === 0 && <li className="list-empty">{archived ? "No archived chats." : emptyText[filter]}</li>}
       {sorted.map((c) => {
         const title = conversationTitle(c, me.id);
         const typers = Object.keys(typing[c.id] ?? {});
@@ -190,11 +223,24 @@ function ChatList({ filter }: { filter: Filter }) {
                     {typers.length ? typingLabel : previewText(c, me.id)}
                     {typers.length > 0 && <TypingDots />}
                   </span>
-                  {unread > 0 && (
-                    <span className="badge" key={unread}>
-                      {unread}
-                    </span>
-                  )}
+                  <span className="chat-flags">
+                    {isMuted(c) && (
+                      <span className="flag" title="Muted" aria-label="Muted">
+                        <BellOffIcon size={16} />
+                      </span>
+                    )}
+                    {c.pinnedAt && (
+                      <span className="flag" title="Pinned" aria-label="Pinned">
+                        <PinIcon size={16} />
+                      </span>
+                    )}
+                    {unread > 0 && (
+                      // A muted chat's count is grey: it is there, but not asking for attention.
+                      <span className={`badge ${isMuted(c) ? "quiet" : ""}`} key={unread}>
+                        {unread}
+                      </span>
+                    )}
+                  </span>
                 </div>
               </div>
             </button>

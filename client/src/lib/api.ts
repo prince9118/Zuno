@@ -1,4 +1,4 @@
-import type { Conversation, Message, User } from "./types";
+import type { ChatSettings, Conversation, Message, User } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -76,6 +76,13 @@ export const api = {
     request<{ conversation: Conversation }>("/conversations/group", {
       method: "POST",
       body: JSON.stringify({ title, memberIds }),
+    }),
+
+  /** Pin, mute or archive a chat, for you only. */
+  chatSettings: (id: string, settings: ChatSettings) =>
+    request<{ conversation: Conversation }>(`/conversations/${id}/settings`, {
+      method: "PATCH",
+      body: JSON.stringify(settings),
     }),
 
   renameGroup: (id: string, title: string) =>
